@@ -1,0 +1,79 @@
+{
+  "case_id": "target_55_atr_boundary",
+  "model_version": "1.2.4",
+  "signal_model_version": "1.2.1",
+  "input": {
+    "kind": "analyze",
+    "candles": {
+      "history": {
+        "start_ts": 600,
+        "count": 22,
+        "step_sec": 60,
+        "open": 10000,
+        "high": 10025,
+        "low": 9975,
+        "close": 10000,
+        "volume": 1000.0
+      },
+      "tail": [
+        {
+          "ts": 1920,
+          "open": 10000,
+          "high": 10155,
+          "low": 9995,
+          "close": 10150,
+          "volume": 3000.0
+        },
+        {
+          "ts": 1980,
+          "open": 10148,
+          "high": 10149,
+          "low": 10065,
+          "close": 10090,
+          "volume": 1200.0
+        },
+        {
+          "ts": 2040,
+          "open": 10090,
+          "high": 10185,
+          "low": 10065,
+          "close": 10180,
+          "volume": 1800.0
+        }
+      ]
+    },
+    "quote": {
+      "ts": 2041,
+      "bid": 10178,
+      "ask": 10180
+    },
+    "event": {
+      "event_id": "g-target",
+      "ts": 1900,
+      "received_ts": 1901,
+      "direction": "LONG"
+    },
+    "now": 2041,
+    "config": {
+      "max_target_atr": 5.0
+    }
+  },
+  "expected": {
+    "status": "SIGNAL",
+    "reason": "APC_CONFIRMED",
+    "direction": "LONG",
+    "pullback_candles": 1,
+    "entry": 10183,
+    "stop_loss": 10060,
+    "tp1": 10333,
+    "tp2": 10447,
+    "sl_stage1": 10140,
+    "be_trigger": 10376,
+    "be_stop": 10202,
+    "score": 70,
+    "grade": "B",
+    "total_friction_ticks": 24,
+    "cost_stop_ticks": 19,
+    "cost_tp_ticks": 8
+  }
+}

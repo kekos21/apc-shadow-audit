@@ -1,0 +1,65 @@
+{
+  "case_id": "spread_boundary",
+  "model_version": "1.2.4",
+  "signal_model_version": "1.2.1",
+  "input": {
+    "kind": "analyze",
+    "candles": {
+      "history": {
+        "start_ts": 600,
+        "count": 22,
+        "step_sec": 60,
+        "open": 10000,
+        "high": 10025,
+        "low": 9975,
+        "close": 10000,
+        "volume": 1000.0
+      },
+      "tail": [
+        {
+          "ts": 1920,
+          "open": 10000,
+          "high": 10180,
+          "low": 9990,
+          "close": 10150,
+          "volume": 3000.0
+        },
+        {
+          "ts": 1980,
+          "open": 10148,
+          "high": 10149,
+          "low": 10080,
+          "close": 10120,
+          "volume": 1200.0
+        },
+        {
+          "ts": 2040,
+          "open": 10120,
+          "high": 10170,
+          "low": 10115,
+          "close": 10160,
+          "volume": 1800.0
+        }
+      ]
+    },
+    "quote": {
+      "ts": 2041,
+      "bid": 10158,
+      "ask": 10163
+    },
+    "event": {
+      "event_id": "g-spread",
+      "ts": 1900,
+      "received_ts": 1901,
+      "direction": "LONG"
+    },
+    "now": 2041
+  },
+  "expected": {
+    "status": "REJECTED",
+    "reason": "SPREAD_TOO_HIGH",
+    "score": null,
+    "grade": null,
+    "pullback_candles": null
+  }
+}

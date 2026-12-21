@@ -1,0 +1,59 @@
+{
+  "case_id": "runner_long",
+  "model_version": "1.2.4",
+  "signal_model_version": "1.2.1",
+  "input": {
+    "kind": "exit_stage",
+    "side": "LONG",
+    "initial_stage": "STAGE_0_INIT",
+    "initial_sl_ticks": 9900,
+    "initial_ts_ms": 1000000,
+    "entry_ticks": 10000,
+    "d_ticks": 100,
+    "cost_stop_ticks": 18,
+    "steps": [
+      {
+        "event": "TP1_FILLED",
+        "event_ts_ms": 1060000,
+        "stage1_sl_retain_d_ratio": 0.35,
+        "trail_buffer_ticks": 5
+      },
+      {
+        "event": "BE_TRIGGER",
+        "event_ts_ms": 1120000
+      },
+      {
+        "event": "TP2_FILLED",
+        "event_ts_ms": 1180000,
+        "runner_steps": 25
+      },
+      {
+        "event": "TRAIL_UPDATE",
+        "event_ts_ms": 1240000,
+        "trail_buffer_ticks": 5,
+        "current_bid_ticks": 10240,
+        "c_prev2": {
+          "ts": 1140,
+          "open": 10140,
+          "high": 10220,
+          "low": 10125,
+          "close": 10200,
+          "volume": 1000.0
+        },
+        "c_prev1": {
+          "ts": 1200,
+          "open": 10200,
+          "high": 10260,
+          "low": 10150,
+          "close": 10240,
+          "volume": 1000.0
+        }
+      }
+    ]
+  },
+  "expected": {
+    "stage": "STAGE_3_RUNNER",
+    "sl_ticks": 10120,
+    "sl_active_since_ms": 1240000
+  }
+}

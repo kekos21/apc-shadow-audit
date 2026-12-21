@@ -1,0 +1,79 @@
+{
+  "case_id": "chase_055_atr_boundary",
+  "model_version": "1.2.4",
+  "signal_model_version": "1.2.1",
+  "input": {
+    "kind": "analyze",
+    "candles": {
+      "history": {
+        "start_ts": 600,
+        "count": 22,
+        "step_sec": 60,
+        "open": 10000,
+        "high": 10025,
+        "low": 9975,
+        "close": 10000,
+        "volume": 1000.0
+      },
+      "tail": [
+        {
+          "ts": 1920,
+          "open": 10000,
+          "high": 10110,
+          "low": 9995,
+          "close": 10100,
+          "volume": 3000.0
+        },
+        {
+          "ts": 1980,
+          "open": 10098,
+          "high": 10099,
+          "low": 10055,
+          "close": 10075,
+          "volume": 1200.0
+        },
+        {
+          "ts": 2040,
+          "open": 10075,
+          "high": 10130,
+          "low": 10070,
+          "close": 10126,
+          "volume": 1800.0
+        }
+      ]
+    },
+    "quote": {
+      "ts": 2041,
+      "bid": 10124,
+      "ask": 10126
+    },
+    "event": {
+      "event_id": "g-chase",
+      "ts": 1900,
+      "received_ts": 1901,
+      "direction": "LONG"
+    },
+    "now": 2041,
+    "config": {
+      "max_confirmation_extension_atr": 0.45
+    }
+  },
+  "expected": {
+    "status": "SIGNAL",
+    "reason": "APC_CONFIRMED",
+    "direction": "LONG",
+    "pullback_candles": 1,
+    "entry": 10129,
+    "stop_loss": 10050,
+    "tp1": 10235,
+    "tp2": 10314,
+    "sl_stage1": 10101,
+    "be_trigger": 10265,
+    "be_stop": 10148,
+    "score": 75,
+    "grade": "B",
+    "total_friction_ticks": 24,
+    "cost_stop_ticks": 19,
+    "cost_tp_ticks": 8
+  }
+}

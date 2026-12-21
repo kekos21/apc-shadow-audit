@@ -1,0 +1,35 @@
+{
+  "case_id": "desync_boundary",
+  "model_version": "1.2.4",
+  "signal_model_version": "1.2.1",
+  "input": {
+    "kind": "sync_quote",
+    "ref_quote": {
+      "venue": "binance",
+      "symbol": "SOLUSDT",
+      "api_symbol": "SOLUSDT",
+      "bid": "99.99",
+      "ask": "100.01",
+      "bid_ticks": 9999,
+      "ask_ticks": 10001,
+      "ts_ms": 2000000
+    },
+    "exec_quote": {
+      "venue": "bingx",
+      "symbol": "SOLUSDT",
+      "api_symbol": "SOL-USDT",
+      "bid": "100.075",
+      "ask": "100.095",
+      "bid_ticks": 10007,
+      "ask_ticks": 10009,
+      "ts_ms": 2000050
+    },
+    "price_scale": "1",
+    "max_venue_desync_pct": "0.08"
+  },
+  "expected": {
+    "status": "VENUE_PRICE_DESYNC",
+    "reject_reason": "VENUE_PRICE_DESYNC",
+    "abs_basis_pct": "0.0850"
+  }
+}

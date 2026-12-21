@@ -1,0 +1,92 @@
+{
+  "case_id": "short_k3_valid",
+  "model_version": "1.2.4",
+  "signal_model_version": "1.2.1",
+  "input": {
+    "kind": "analyze",
+    "candles": {
+      "history": {
+        "start_ts": 600,
+        "count": 22,
+        "step_sec": 60,
+        "open": 10000,
+        "high": 10025,
+        "low": 9975,
+        "close": 10000,
+        "volume": 1000.0
+      },
+      "tail": [
+        {
+          "ts": 1920,
+          "open": 10000,
+          "high": 10010,
+          "low": 9820,
+          "close": 9850,
+          "volume": 3000.0
+        },
+        {
+          "ts": 1980,
+          "open": 9852,
+          "high": 9890,
+          "low": 9851,
+          "close": 9865,
+          "volume": 1200.0
+        },
+        {
+          "ts": 2040,
+          "open": 9865,
+          "high": 9905,
+          "low": 9860,
+          "close": 9880,
+          "volume": 1100.0
+        },
+        {
+          "ts": 2100,
+          "open": 9880,
+          "high": 9915,
+          "low": 9870,
+          "close": 9895,
+          "volume": 1000.0
+        },
+        {
+          "ts": 2160,
+          "open": 9895,
+          "high": 9900,
+          "low": 9830,
+          "close": 9840,
+          "volume": 1800.0
+        }
+      ]
+    },
+    "quote": {
+      "ts": 2161,
+      "bid": 9840,
+      "ask": 9842
+    },
+    "event": {
+      "event_id": "g-sk3",
+      "ts": 1900,
+      "received_ts": 1901,
+      "direction": "SHORT"
+    },
+    "now": 2161
+  },
+  "expected": {
+    "status": "SIGNAL",
+    "reason": "APC_CONFIRMED",
+    "direction": "SHORT",
+    "pullback_candles": 3,
+    "entry": 9838,
+    "stop_loss": 9920,
+    "tp1": 9731,
+    "tp2": 9651,
+    "sl_stage1": 9867,
+    "be_trigger": 9701,
+    "be_stop": 9820,
+    "score": 75,
+    "grade": "B",
+    "total_friction_ticks": 22,
+    "cost_stop_ticks": 18,
+    "cost_tp_ticks": 7
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "case_id": "stage1_long",
+  "model_version": "1.2.4",
+  "signal_model_version": "1.2.1",
+  "input": {
+    "kind": "exit_stage",
+    "side": "LONG",
+    "initial_stage": "STAGE_0_INIT",
+    "initial_sl_ticks": 9900,
+    "initial_ts_ms": 1000000,
+    "entry_ticks": 10000,
+    "d_ticks": 100,
+    "cost_stop_ticks": 18,
+    "steps": [
+      {
+        "event": "TP1_FILLED",
+        "event_ts_ms": 1060000,
+        "stage1_sl_retain_d_ratio": 0.35,
+        "trail_buffer_ticks": 5,
+        "c_prev1": {
+          "ts": 1020,
+          "open": 9960,
+          "high": 10050,
+          "low": 9940,
+          "close": 10040,
+          "volume": 1000.0
+        }
+      }
+    ]
+  },
+  "expected": {
+    "stage": "STAGE_1_TP1",
+    "sl_ticks": 9965,
+    "sl_active_since_ms": 1060000
+  }
+}
