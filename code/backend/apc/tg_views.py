@@ -1035,7 +1035,12 @@ def format_barriers_message(
         f"ROOT OPPORTUNITIES: {int(r.get('root_opportunities') or 0)}",
         f"• Sample selected: {int(r.get('sample_selected') or 0)}",
         f"• Capacity admitted: {int(r.get('capacity_admitted') or 0)} (rejected: {int(r.get('capacity_rejected') or 0)})",
-        f"• Completed: {int(r.get('trajectories_completed') or 0)} / {int(r.get('trajectories_total') or 0)}",
+        f"• Completed: {int(r.get('trajectories_completed') or 0)} / {int(r.get('trajectories_total') or 0)}"
+        + (
+            f" (active: {int(r.get('trajectories_active') or 0)}, truncated: {int(r.get('trajectories_truncated') or 0)})"
+            if int(r.get("trajectories_active") or 0) > 0 or int(r.get("trajectories_truncated") or 0) > 0
+            else ""
+        ),
         f"• Capacity loss: {float(r.get('capacity_loss_pct') or 0.0):.2f}% [{r.get('capacity_status') or 'UNKNOWN'}]",
         f"• Incomplete: {float(r.get('incomplete_pct') or 0.0):.2f}%",
     ]
@@ -1043,7 +1048,7 @@ def format_barriers_message(
         lines.extend(
             [
                 SEP,
-                f"Якорь {anchor_label} (Ref valid: {int(r.get('reference_valid') or 0)} · Exec valid: {int(r.get('executable_valid') or 0)} · Risk valid: {int(r.get('risk_valid') or 0)})",
+                f"Якорь {anchor_label} (Ref valid: {int(r.get('reference_valid') or 0)} · Exec valid: {int(r.get('executable_valid') or 0)}/{int(r.get('execution_trajectories_count') or 0)} trj · Risk valid: {int(r.get('risk_valid') or 0)})",
                 "Observed before INITIAL SL (hits/denom · bounds):",
             ]
         )
@@ -1073,7 +1078,12 @@ def format_barriers_message(
             SEP,
             "DATA QUALITY:",
             f"• Unique roots: {int(r.get('root_opportunities') or 0)} · symbols: {int(r.get('unique_symbols') or 0)} · days: {int(r.get('unique_trading_days') or 0)}",
-            f"• Ref valid: {int(r.get('reference_valid') or 0)} · Exec coverage: {float(r.get('executable_coverage_pct') or 0.0):.1f}% · TS reliable: {int(r.get('timestamp_reliable_count') or 0)}",
+            f"• Ref valid: {int(r.get('reference_valid') or 0)} · Exec coverage: {float(r.get('executable_coverage_pct') or 0.0):.1f}% (exec-trj: {int(r.get('execution_trajectories_count') or 0)}) · TS reliable: {int(r.get('timestamp_reliable_count') or 0)}"
+            + (
+                f" (act: {int(r.get('timestamp_reliable_active') or 0)}, fin: {int(r.get('timestamp_reliable_finalized') or 0)})"
+                if int(r.get("trajectories_active") or 0) > 0
+                else ""
+            ),
             f"• Data gaps: {int(r.get('total_data_gaps') or 0)} · max: {int(r.get('max_data_gap_ms') or 0)}ms",
             f"• Representative: {r.get('capacity_status') or 'NOT_ESTABLISHED'}",
             f"• Gate 3.5A: {g35.get('verdict') or 'INCONCLUSIVE'}",
@@ -1226,6 +1236,7 @@ def handle_apc_observability_command(
                     f"• Sample: {st['sample_adequacy']}",
                 ]
             )
+        lines.append("Примечание: APC Signals = eval-записи structural_signal=1 (≠ уник. кандидаты).")
         lines.append("EDGE: NOT VALIDATED")
         return _clip_message("\n".join(lines))
 

@@ -891,6 +891,100 @@ class OpportunityTracker:
                 if tr.candidate_id == candidate_id:
                     tr.mark_baseline_trade_closed(closed_ts_ms)
 
+    def finalize_orphaned_trajectories(
+        self, *, now_ts_ms: Optional[int] = None
+    ) -> int:
+        """Close DB trajectories left ACTIVE by a prior process restart as TRUNCATED.
+
+        Preserves honest ``timestamp_reliability`` computed directly from persisted
+        ``apc_trajectory_points`` rows so post-fix trajectories are not mislabeled
+        as ``TIMESTAMP_UNKNOWN`` forever.
+        """
+        if not self.enabled:
+            return 0
+        now_ms = int(now_ts_ms) if now_ts_ms is not None else int(time.time() * 1000)
+        with self._lock:
+            live_ids = set(self._active_trajectories.keys())
+        closed = 0
+        try:
+            with db.connect(self._db_path) as conn:
+                active_rows = conn.execute(
+                    """
+                    SELECT trajectory_id, anchor_id
+                    FROM apc_trajectories
+                    WHERE status = 'ACTIVE'
+                    """
+                ).fetchall()
+                orphans = [r for r in active_rows if str(r["trajectory_id"]) not in live_ids]
+                if not orphans:
+                    return 0
+                orphan_ids = [str(r["trajectory_id"]) for r in orphans]
+                placeholders = ",".join("?" for _ in orphan_ids)
+                pt_stats: dict[str, tuple[int, int]] = {}
+                for pr in conn.execute(
+                    f"""
+                    SELECT trajectory_id,
+                           COUNT(*) AS n_pts,
+                           SUM(CASE WHEN exchange_ts_ms IS NULL OR exchange_ts_ms <= 0 THEN 1 ELSE 0 END) AS missing_ex
+                    FROM apc_trajectory_points
+                    WHERE trajectory_id IN ({placeholders})
+                    GROUP BY trajectory_id
+                    """,
+                    tuple(orphan_ids),
+                ).fetchall():
+                    pt_stats[str(pr["trajectory_id"])] = (
+                        int(pr["n_pts"] or 0),
+                        int(pr["missing_ex"] or 0),
+                    )
+                for row in orphans:
+                    tid = str(row["trajectory_id"])
+                    anc_id = str(row["anchor_id"])
+                    n_pts, missing_ex = pt_stats.get(tid, (0, 0))
+                    ts_rel = (
+                        "TIMESTAMP_RELIABLE"
+                        if (n_pts > 0 and missing_ex == 0)
+                        else "TIMESTAMP_UNKNOWN"
+                    )
+                    summary = {
+                        "trajectory_id": tid,
+                        "status": "TRUNCATED",
+                        "reason": "PROCESS_RESTART_ORPHAN",
+                        "trajectory_complete": False,
+                        "timestamp_reliability": ts_rel,
+                        "replay_quality": "REPLAY_INSUFFICIENT_DATA",
+                        "observations_persisted": n_pts,
+                    }
+                    conn.execute(
+                        """
+                        UPDATE apc_trajectories
+                        SET completed_ts_ms = ?,
+                            status = 'TRUNCATED',
+                            trajectory_complete = 0,
+                            timestamp_reliability = ?,
+                            replay_quality = 'REPLAY_INSUFFICIENT_DATA',
+                            summary_json = ?
+                        WHERE trajectory_id = ? AND status = 'ACTIVE'
+                        """,
+                        (now_ms, ts_rel, _json_dumps(summary), tid),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE apc_sampling_decisions
+                        SET tracking_completed_ts_ms = COALESCE(tracking_completed_ts_ms, ?),
+                            outcome_observed = 0
+                        WHERE sampling_unit_id = ?
+                        """,
+                        (now_ms, anc_id),
+                    )
+                    closed += 1
+            with self._lock:
+                self._db_writes += 1
+        except sqlite3.Error:
+            with self._lock:
+                self._errors += 1
+            return 0
+        return closed
+
     def finalize_trajectory(
         self,
         trajectory_id: str,
@@ -1068,6 +1162,7 @@ def get_barriers_report(
         tr_ids = [r["trajectory_id"] for r in tr_rows]
 
         touch_rows: list[dict[str, Any]] = []
+        active_pt_stats: dict[str, tuple[int, int]] = {}
         if tr_ids:
             bt_sql = (
                 "SELECT bt.* FROM apc_barrier_touches bt "
@@ -1075,16 +1170,49 @@ def get_barriers_report(
                 + tr_where.replace("started_ts_ms", "t.started_ts_ms").replace("entry_anchor", "t.entry_anchor")
             )
             touch_rows = [dict(r) for r in conn.execute(bt_sql, tuple(tr_params)).fetchall()]
+            active_ids = [str(r["trajectory_id"]) for r in tr_rows if r.get("status") == "ACTIVE"]
+            if active_ids:
+                placeholders = ",".join("?" for _ in active_ids)
+                for pr in conn.execute(
+                    f"""
+                    SELECT trajectory_id,
+                           COUNT(*) AS n_pts,
+                           SUM(CASE WHEN exchange_ts_ms IS NULL OR exchange_ts_ms <= 0 THEN 1 ELSE 0 END) AS missing_ex
+                    FROM apc_trajectory_points
+                    WHERE trajectory_id IN ({placeholders})
+                    GROUP BY trajectory_id
+                    """,
+                    tuple(active_ids),
+                ).fetchall():
+                    active_pt_stats[str(pr["trajectory_id"])] = (
+                        int(pr["n_pts"] or 0),
+                        int(pr["missing_ex"] or 0),
+                    )
 
     cap_report = evaluate_capacity_loss(sd_rows)
     completed = [r for r in tr_rows if r.get("status") == "COMPLETED"]
+    active_tr = [r for r in tr_rows if r.get("status") == "ACTIVE"]
+    truncated_tr = [r for r in tr_rows if r.get("status") == "TRUNCATED"]
     incomplete_n = sum(1 for r in tr_rows if not bool(r.get("trajectory_complete")))
     incomplete_pct = round((incomplete_n / len(tr_rows)) * 100.0, 2) if tr_rows else 0.0
 
     ref_valid = sum(1 for r in tr_rows if r.get("reference_entry_price") is not None)
     exec_valid = sum(1 for r in tr_rows if r.get("executable_entry_price") is not None)
     risk_valid = sum(1 for r in tr_rows if r.get("initial_risk_usd") is not None)
-    ts_reliable = sum(1 for r in tr_rows if r.get("timestamp_reliability") == "TIMESTAMP_RELIABLE")
+    ref_trj_count = sum(1 for r in tr_rows if r.get("trajectory_kind") == "REFERENCE_TRAJECTORY")
+    exec_trj_count = sum(1 for r in tr_rows if r.get("trajectory_kind") == "EXECUTION_TRAJECTORY")
+    ts_reliable_finalized = sum(
+        1
+        for r in tr_rows
+        if r.get("status") != "ACTIVE" and r.get("timestamp_reliability") == "TIMESTAMP_RELIABLE"
+    )
+    ts_reliable_active = sum(
+        1
+        for r in active_tr
+        if active_pt_stats.get(str(r["trajectory_id"]), (0, 0))[0] > 0
+        and active_pt_stats.get(str(r["trajectory_id"]), (0, 0))[1] == 0
+    )
+    ts_reliable = ts_reliable_finalized + ts_reliable_active
     total_gaps = sum(int(r.get("data_gap_count") or 0) for r in tr_rows)
     max_gap_ms = max((int(r.get("max_data_gap_ms") or 0) for r in tr_rows), default=0)
 
@@ -1172,12 +1300,18 @@ def get_barriers_report(
         "capacity_status": cap_report.status,
         "trajectories_total": len(tr_rows),
         "trajectories_completed": len(completed),
+        "trajectories_active": len(active_tr),
+        "trajectories_truncated": len(truncated_tr),
         "incomplete_pct": incomplete_pct,
         "reference_valid": ref_valid,
         "executable_valid": exec_valid,
+        "reference_trajectories_count": ref_trj_count,
+        "execution_trajectories_count": exec_trj_count,
         "executable_coverage_pct": exec_cov_pct,
         "risk_valid": risk_valid,
         "timestamp_reliable_count": ts_reliable,
+        "timestamp_reliable_active": ts_reliable_active,
+        "timestamp_reliable_finalized": ts_reliable_finalized,
         "total_data_gaps": total_gaps,
         "max_data_gap_ms": max_gap_ms,
         "ambiguous_pct": ambiguous_pct,

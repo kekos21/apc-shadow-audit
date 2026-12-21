@@ -731,3 +731,114 @@ def test_ast_no_real_order_paths_in_research_runtime() -> None:
             elif isinstance(node, ast.ImportFrom):
                 for alias in node.names:
                     assert alias.name not in forbidden_names, f"Forbidden import {alias.name} in {py_file}"
+
+
+def test_orphan_recovery_and_live_ts_reliability_in_barriers_report(wiring_db: Path) -> None:
+    """v1.2.5.10: restart orphans close as TRUNCATED with honest TS reliability, and ACTIVE rows report live TS reliability."""
+    from backend.apc.barrier_tracker import TrajectoryObservation
+    from backend.apc.opportunity_tracker import get_barriers_report
+    from backend.apc.sampling import StopModelVersion
+    from backend.apc.tg_views import format_barriers_message
+
+    t0 = 1_700_000_000_000
+    tracker1 = OpportunityTracker(
+        config=OpportunityTrackerConfig(enabled=True, e1_sample_probability=Decimal("1.00")),
+        db_path=str(wiring_db),
+    )
+
+    def _add_trj(tracker: OpportunityTracker, tag: str, ex_ts: Optional[int]) -> str:
+        root_id = tracker.register_root_opportunity(
+            primary_event_id=f"ev-orp-{tag}",
+            symbol=f"ORP{tag}USDT",
+            direction="LONG",
+            registered_market_ts_ms=t0,
+            registered_available_ts_ms=t0,
+            primary_trigger_source="test",
+            reference_exchange="binance",
+        )
+        assert root_id is not None
+        imp_id = build_impulse_hypothesis_id(
+            root_opportunity_id=root_id,
+            impulse_open_ts=t0 // 1000,
+            impulse_close_ts=t0 // 1000 + 60,
+            direction="LONG",
+            reference_exchange="binance",
+        )
+        anc = build_causal_entry_anchor(
+            root_opportunity_id=root_id,
+            impulse_hypothesis_id=imp_id,
+            anchor_type="E1",
+            direction="LONG",
+            anchor_market_ts_ms=t0,
+            anchor_available_ts_ms=t0,
+            decision_ts_ms=t0,
+            decision_sequence_id=1,
+            entry_eligible_ts_ms=t0,
+            reference_price_ticks=100,
+            initial_stop_ticks=90,
+            reference_exchange="binance",
+            tick_size="0.01",
+            config_hash="cfg",
+            stop_model_version=StopModelVersion.E1_FIRST_PULLBACK_V1.value,
+        )
+        sk = MarketStreamKey(
+            exchange="binance", symbol=f"ORP{tag}USDT", market_type="PERP", data_kind="BEST_QUOTE", stream_generation=1
+        )
+        res = tracker.register_anchor_and_sample(
+            anchor=anc,
+            cohort=SamplingCohort.E1_PULLBACK,
+            symbol=f"ORP{tag}USDT",
+            reference_entry_price=1.0,
+            structural_stop_price=0.9,
+            trajectory_kind=TrajectoryKind.REFERENCE_TRAJECTORY,
+            stream_key=sk,
+        )
+        assert res and res["trajectory_id"]
+        tid = str(res["trajectory_id"])
+        tracker.poll_active_streams(
+            now_ms=t0 + 5000,
+            fetch_fn=lambda k: TrajectoryObservation(
+                sequence_number=0,
+                available_ts_ms=t0 + 5000,
+                received_ts_ms=t0 + 5000,
+                exchange_ts_ms=ex_ts,
+                bid_ticks=100,
+                ask_ticks=101,
+                reference_mid=1.005,
+                source="binance",
+                data_quality="OK",
+            )
+            if k == sk
+            else None,
+        )
+        return tid
+
+    # Two trajectories before simulated restart: one with exchange_ts_ms, one without.
+    _add_trj(tracker1, "A", t0 + 4900)
+    _add_trj(tracker1, "B", None)
+
+    # Before restart, ACTIVE report must already reflect live TS reliability = 1 (not 0!).
+    rep_live = get_barriers_report(db_path=str(wiring_db))
+    assert rep_live["trajectories_active"] == 2
+    assert rep_live["timestamp_reliable_active"] == 1
+    assert rep_live["timestamp_reliable_count"] == 1
+    assert rep_live["execution_trajectories_count"] == 0
+    msg_live = format_barriers_message(rep_live, window_label="7d")
+    assert "active: 2" in msg_live
+    assert "TS reliable: 1 (act: 1, fin: 0)" in msg_live
+    assert "Exec valid: 0/0 trj" in msg_live
+
+    # Simulate process restart: new tracker instance has empty _active_trajectories.
+    tracker2 = OpportunityTracker(
+        config=OpportunityTrackerConfig(enabled=True, e1_sample_probability=Decimal("1.00")),
+        db_path=str(wiring_db),
+    )
+    closed = tracker2.finalize_orphaned_trajectories(now_ts_ms=t0 + 60_000)
+    assert closed == 2
+    assert tracker2.finalize_orphaned_trajectories(now_ts_ms=t0 + 65_000) == 0
+
+    rep_after = get_barriers_report(db_path=str(wiring_db))
+    assert rep_after["trajectories_active"] == 0
+    assert rep_after["trajectories_truncated"] == 2
+    assert rep_after["timestamp_reliable_finalized"] == 1
+    assert rep_after["timestamp_reliable_count"] == 1

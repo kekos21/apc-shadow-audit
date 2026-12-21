@@ -268,6 +268,16 @@ class ResearchRuntimeCoordinator:
             build_commit=self._build_commit,
             quota_allocator=self.quota_allocator,
         )
+        if self.opportunity_tracker.enabled:
+            try:
+                closed_orphans = self.opportunity_tracker.finalize_orphaned_trajectories()
+                if closed_orphans:
+                    logger.info(
+                        "Closed %d orphaned ACTIVE trajectories on startup (TRUNCATED)",
+                        closed_orphans,
+                    )
+            except Exception:
+                logger.debug("Orphaned trajectory cleanup skipped", exc_info=True)
         min_vol = Decimal(str(getattr(runner_config, "min_vol_24h_usd", 15_000_000) or 15_000_000))
         ref_exs = tuple(getattr(runner_config, "reference_exchanges", ("binance", "bybit")) or ("binance", "bybit"))
         self.universe = ResearchUniverse(
