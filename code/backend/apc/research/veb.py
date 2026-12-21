@@ -67,6 +67,30 @@ class VEBConfig:
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return sha256(canonical).hexdigest()[:16]
 
+    @classmethod
+    def for_timeframe(cls, timeframe: str = "1m") -> "VEBConfig":
+        """Timeframe-scaled VEB profile (v1.2.5.11, P0-7); 1m defaults remain unchanged."""
+        from dataclasses import replace
+
+        from .types import default_entry_ttl_sec, default_max_entry_deviation_pct, normalize_timeframe
+
+        tf = normalize_timeframe(timeframe, default="1m")
+        if tf == "15m":
+            return replace(
+                cls(),
+                max_range_width_pct=D("6.50"),
+                max_entry_deviation_pct=default_max_entry_deviation_pct(tf),
+                entry_ttl_sec=default_entry_ttl_sec(tf),
+            )
+        if tf == "5m":
+            return replace(
+                cls(),
+                max_range_width_pct=D("4.00"),
+                max_entry_deviation_pct=default_max_entry_deviation_pct(tf),
+                entry_ttl_sec=default_entry_ttl_sec(tf),
+            )
+        return cls()
+
 
 def evaluate_veb(
     snapshot: ResearchSnapshot,
@@ -276,14 +300,17 @@ def check_veb_stop_economics(
     taker_fee_bps: Decimal = D("5"),
     stop_slippage_bps: Decimal = D("8"),
     min_stop_to_friction_ratio: Decimal = D("4.0"),
+    spread_ticks: int = 0,
 ) -> tuple[bool, Optional[str], int, int]:
-    """Verify VEB fixed structural stop passes friction economics without widening it."""
+    """Verify VEB fixed structural stop passes friction economics without widening it (`RULE 25`)."""
     d_ticks = abs(int(entry_ticks) - int(stop_ticks))
+    eff_spread = max(0, int(spread_ticks))
     stop_cost_ticks = max(
         1,
         ceil_ticks(
             D(int(entry_ticks)) * (taker_fee_bps + taker_fee_bps + stop_slippage_bps) / D("10000")
-        ),
+        )
+        + eff_spread,
     )
     if d_ticks <= 0 or D(d_ticks) < D(stop_cost_ticks) * min_stop_to_friction_ratio:
         return False, "VEB_STOP_BELOW_FRICTION", d_ticks, stop_cost_ticks

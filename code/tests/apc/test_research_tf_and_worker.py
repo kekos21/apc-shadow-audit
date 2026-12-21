@@ -457,14 +457,14 @@ def test_v1257_lsr_tp2_reaches_opposite_edge_and_entry_deviation_enforced(
     )
     assert ok2 is False and reason2 == "LSR_TP2_BEYOND_RANGE_EDGE"
 
-    # Entry deviation > 0.20% vs signal_close_ticks (10120 -> 10080 is 0.395%) -> rejected!
+    # Entry deviation: 1m caps at 0.20% (0.395% rejected); 15m caps at 0.80% (0.988% rejected, v1.2.5.11 P0-7).
     db_file = tmp_path / "dev_check.db"
     monkeypatch.setenv("DB_PATH", str(db_file))
     db.init_db(db_file)
     mgr = ShadowBookManager(db_path=str(db_file))
-    pol = default_lsr_book_policy(timeframe="15m")
-    res = mgr.attempt_open_position(
-        policy=pol,
+    pol_1m = default_lsr_book_policy(timeframe="1m")
+    res_1m = mgr.attempt_open_position(
+        policy=pol_1m,
         signal=sig,
         quote=ExecutionQuoteInput(
             execution_exchange="bingx",
@@ -477,8 +477,43 @@ def test_v1257_lsr_tp2_reaches_opposite_edge_and_entry_deviation_enforced(
         reference_exchange="binance",
         shadow_trading_enabled=True,
     )
-    assert res["opened"] is False
-    assert res["reject_reason"] == "ENTRY_DEVIATION_TOO_HIGH"
+    assert res_1m["opened"] is False
+    assert res_1m["reject_reason"] == "ENTRY_DEVIATION_TOO_HIGH"
+
+    pol_15m = default_lsr_book_policy(timeframe="15m")
+    sig_15m = StructuralSignal(
+        strategy_id=StrategyId.LSR,
+        strategy_version="1.0.0",
+        symbol="BTCUSDT",
+        direction=Direction.SHORT,
+        signal_candle_ts_ms=1_700_000_900_000,
+        decision_ts_ms=1_700_000_905_000,
+        expires_ts_ms=1_700_000_945_000,
+        reference_stop_ticks=10200,
+        reference_level_ticks=10150,
+        features=(
+            ("range_mid_ticks", "10000"),
+            ("previous_high", "10150"),
+            ("previous_low", "9850"),
+            ("signal_close_ticks", "10120"),
+        ),
+    )
+    res_15m = mgr.attempt_open_position(
+        policy=pol_15m,
+        signal=sig_15m,
+        quote=ExecutionQuoteInput(
+            execution_exchange="binance",
+            bid_ticks=10020,
+            ask_ticks=10022,
+            tick_size=D("0.1"),
+            quote_available_ts_ms=1_700_000_905_000,
+        ),
+        now_ts_ms=1_700_000_905_000,
+        reference_exchange="binance",
+        shadow_trading_enabled=True,
+    )
+    assert res_15m["opened"] is False
+    assert res_15m["reject_reason"] == "ENTRY_DEVIATION_TOO_HIGH"
 
 
 def test_binance_and_bybit_execution_meta_quotes_and_research_venue_isolation(

@@ -501,7 +501,7 @@ def format_research_close_card(position: Mapping[str, Any], *, balance_usd: floa
             f"{icon} {sid} | SHADOW CLOSED",
             f"{position.get('symbol')} {position.get('direction')}",
             f"Result: {res_r:+.2f}R · Net PnL: {net:+.2f} USDT",
-            f"Gross: {gross:+.2f} · Fees: -{fees:.2f} · Funding: 0.00",
+            f"Gross: {gross:+.2f} · Fees: -{fees:.2f} · Funding: {float(position.get('funding_usd') or 0.0):+.2f}",
             f"MFE: +{float(position.get('mfe_r') or 0.0):.2f}R · MAE: -{float(position.get('mae_r') or 0.0):.2f}R",
             f"Duration: {dur // 60:02d}m {dur % 60:02d}s · Exit: {position.get('exit_reason')}",
             f"Balance: ${balance_usd:.2f} · 🧪 RESEARCH ONLY",

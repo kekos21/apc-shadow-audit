@@ -65,6 +65,22 @@ class LSRConfig:
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return sha256(canonical).hexdigest()[:16]
 
+    @classmethod
+    def for_timeframe(cls, timeframe: str = "1m") -> "LSRConfig":
+        """Timeframe-scaled LSR profile (v1.2.5.11, P0-7); 1m defaults remain unchanged."""
+        from dataclasses import replace
+
+        from .types import default_entry_ttl_sec, default_max_entry_deviation_pct, normalize_timeframe
+
+        tf = normalize_timeframe(timeframe, default="1m")
+        if tf in ("5m", "15m"):
+            return replace(
+                cls(),
+                max_entry_deviation_pct=default_max_entry_deviation_pct(tf),
+                entry_ttl_sec=default_entry_ttl_sec(tf),
+            )
+        return cls()
+
 
 def evaluate_lsr(
     snapshot: ResearchSnapshot,

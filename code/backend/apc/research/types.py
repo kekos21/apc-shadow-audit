@@ -66,6 +66,16 @@ def default_max_spread_pct(timeframe: str) -> Decimal:
     return Decimal("0.04")
 
 
+def default_max_entry_deviation_pct(timeframe: str) -> Decimal:
+    """Adaptive entry deviation cap scaled by candle timeframe (v1.2.5.11, P0-7)."""
+    tf = normalize_timeframe(timeframe, default="1m")
+    if tf == "15m":
+        return Decimal("0.80")
+    if tf == "5m":
+        return Decimal("0.45")
+    return Decimal("0.20")
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = str(os.getenv(name, "") or "").strip().lower()
     if not raw:

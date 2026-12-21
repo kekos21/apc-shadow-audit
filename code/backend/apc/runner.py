@@ -1862,6 +1862,12 @@ class APCShadowRunner:
                 try:
                     event_ms = int(event_ts) * 1000
                     recv_ms = max(event_ms, int(received_ts) * 1000)
+                    raw_ref_ex = str(entry["venue"] or exchange or "").strip().lower()
+                    clean_ref_ex = (
+                        raw_ref_ex
+                        if raw_ref_ex in ("binance", "bybit", "bingx", "bitunix", "weex")
+                        else None
+                    )
                     root_opportunity_id = self.opportunity_tracker.register_root_opportunity(
                         primary_event_id=str(event_id),
                         symbol=symbol,
@@ -1869,7 +1875,8 @@ class APCShadowRunner:
                         registered_market_ts_ms=event_ms,
                         registered_available_ts_ms=recv_ms,
                         primary_trigger_source=source,
-                        reference_exchange=entry["venue"] or exchange,
+                        candidate_id=candidate_id,
+                        reference_exchange=clean_ref_ex,
                         metadata={
                             "event_type": event_type,
                             "vol_24h_usd": vol_24h_usd,

@@ -363,6 +363,7 @@ class OpportunityTracker:
         self.stream_collector = MarketStreamCollector()
         self._lock = threading.RLock()
         self._active_trajectories: dict[str, ActiveTrajectory] = {}
+        self._seen_anchor_dedup_keys: set[tuple[str, str, int, str]] = set()
         self._pending_point_rows: deque[tuple[Any, ...]] = deque()
         self._queue_dropped: int = 0
         self._errors: int = 0
@@ -610,10 +611,26 @@ class OpportunityTracker:
                     trajectory_kind=trajectory_kind,
                     execution_venue=anchor.execution_exchange,
                 )
+                dedup_key = (
+                    str(symbol).strip().upper(),
+                    str(anchor.direction).strip().upper(),
+                    int(anchor.market_ts_ms),
+                    str(anchor.anchor_type).strip().upper(),
+                )
+                is_late_e0_e1 = (
+                    anchor.anchor_type in ("E0", "E1")
+                    and (int(anchor.decision_ts_ms) - int(anchor.market_ts_ms)) > 15_000
+                )
                 if traj_id in self._active_trajectories:
                     capacity_admitted = 1
                     started_ts_ms = self._active_trajectories[traj_id].started_ts_ms
                     trajectory = self._active_trajectories[traj_id]
+                elif dedup_key in self._seen_anchor_dedup_keys:
+                    capacity_admitted = 0
+                    capacity_reason = "DUPLICATE_IMPULSE_ANCHOR"
+                elif is_late_e0_e1:
+                    capacity_admitted = 0
+                    capacity_reason = "LATE_ANCHOR_EXCEEDED_15S"
                 elif active_traj_n >= int(self.config.max_active_trajectories):
                     capacity_admitted = 0
                     capacity_reason = "MAX_ACTIVE_TRAJECTORIES_REACHED"
@@ -674,6 +691,7 @@ class OpportunityTracker:
                             build_commit=anchor.build_commit or self._build_commit,
                         )
                         self._active_trajectories[traj_id] = trajectory
+                        self._seen_anchor_dedup_keys.add(dedup_key)
                         if stream_key is not None:
                             self.stream_collector.subscribe(stream_key, traj_id)
 

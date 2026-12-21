@@ -291,14 +291,10 @@ class ResearchRuntimeCoordinator:
             run_id=self._run_id,
         )
         resolved_veb_cfg = (
-            veb_config
-            if veb_config is not None
-            else dataclass_replace(VEBConfig(), entry_ttl_sec=default_entry_ttl_sec(self.veb_timeframe))
+            veb_config if veb_config is not None else VEBConfig.for_timeframe(self.veb_timeframe)
         )
         resolved_lsr_cfg = (
-            lsr_config
-            if lsr_config is not None
-            else dataclass_replace(LSRConfig(), entry_ttl_sec=default_entry_ttl_sec(self.lsr_timeframe))
+            lsr_config if lsr_config is not None else LSRConfig.for_timeframe(self.lsr_timeframe)
         )
         self.router = MultiStrategyRouter(
             flags=self.flags,
@@ -682,7 +678,7 @@ class ResearchRuntimeCoordinator:
                 ClosedCandle(
                     open_ts_ms=close_ms - interval_ms,
                     close_ts_ms=close_ms,
-                    available_ts_ms=min(avail_ms, close_ms + 500),
+                    available_ts_ms=avail_ms,
                     open_ticks=o_t,
                     high_ticks=h_t,
                     low_ticks=l_t,
@@ -755,6 +751,7 @@ class ResearchRuntimeCoordinator:
                             target_tick=target_tick,
                         )
                         if aligned is not None:
+                            sync_scale = Decimal(str(getattr(sync, "price_scale", 1) or 1))
                             q_in = ExecutionQuoteInput(
                                 execution_exchange=ex,
                                 bid_ticks=aligned[0],
@@ -762,6 +759,7 @@ class ResearchRuntimeCoordinator:
                                 tick_size=target_tick,
                                 quote_available_ts_ms=_quote_received_ts_ms(eq, now_ms),
                                 max_quote_age_ms=max_exec_age,
+                                price_scale=sync_scale if sync_scale > 0 else Decimal("1"),
                                 abs_basis_pct=(
                                     Decimal(str(sync.abs_basis_pct))
                                     if getattr(sync, "abs_basis_pct", None) is not None
@@ -779,7 +777,8 @@ class ResearchRuntimeCoordinator:
                                 fallback_candidate = q_in
                             continue
                 except Exception:
-                    pass
+                    # Never silently bypass basis validation on fetch_sync failure (P1-3).
+                    continue
 
             try:
                 q = self._fetch_venue_quote(
@@ -858,7 +857,13 @@ class ResearchRuntimeCoordinator:
                 decision_ts_ms=now_ms,
                 symbol=signal.symbol,
             )
-            entry_t = execution_result.get("entry_ticks") or signal.reference_level_ticks
+            # Use causal signal close ticks (NEVER swept reference_level_ticks, P0-4).
+            sig_close_raw = signal.features_dict().get("signal_close_ticks")
+            entry_t = (
+                int(execution_result["entry_ticks"])
+                if execution_result.get("entry_ticks")
+                else (int(sig_close_raw) if sig_close_raw is not None else None)
+            )
             stop_t = execution_result.get("stop_ticks") or signal.reference_stop_ticks
             risk_usd = float(execution_result.get("actual_risk_usd") or 2.0)
             anchor = build_causal_entry_anchor(
@@ -978,6 +983,13 @@ class ResearchRuntimeCoordinator:
                 bar_key = (sym, tf)
                 with self._lock:
                     if self._last_evaluated_bar.get(bar_key, -1) >= closed_bar_ms:
+                        continue
+                    # Avoid re-evaluating expired bars after a restart (P1-1b).
+                    if (
+                        bar_key not in self._last_evaluated_bar
+                        and (eval_ms - closed_bar_ms) >= max_ttl_ms
+                    ):
+                        self._last_evaluated_bar[bar_key] = closed_bar_ms
                         continue
                 inst = self.universe.get_instrument(sym)
                 if inst is None or inst.tick_size <= 0:

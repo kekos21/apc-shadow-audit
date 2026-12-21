@@ -140,6 +140,8 @@ class CausalMarketDataStore:
 
         self._clock_epoch: int = 0
         self._last_available_ts_ms: Optional[int] = None
+        self._last_wall_ms: Optional[int] = None
+        self._last_mono_ms: Optional[int] = None
         self._clock_discontinuity_count: int = 0
         self._queue_dropped: int = 0
         self._published_count: int = 0
@@ -255,6 +257,62 @@ class CausalMarketDataStore:
         self._pending_by_seq[event.sequence_id] = event
         return True
 
+    def _check_local_wall_clock_discontinuity_locked(
+        self,
+        *,
+        symbol: str,
+    ) -> Optional[CausalEvent]:
+        """Detect real OS wall-clock backward jumps using wall vs monotonic delta (P0-5)."""
+        now_wall = int(time.time() * 1000)
+        now_mono = int(time.monotonic() * 1000)
+        if self._last_wall_ms is None or self._last_mono_ms is None:
+            self._last_wall_ms = now_wall
+            self._last_mono_ms = now_mono
+            return None
+        wall_delta = now_wall - self._last_wall_ms
+        mono_delta = now_mono - self._last_mono_ms
+        drift_ms = wall_delta - mono_delta
+        self._last_wall_ms = now_wall
+        self._last_mono_ms = now_mono
+        if drift_ms < -self._clock_discontinuity_threshold_ms:
+            self._clock_epoch += 1
+            self._clock_discontinuity_count += 1
+            self._next_seq += 1
+            seq = self._next_seq
+            marker = CausalEvent(
+                sequence_id=seq,
+                event_id=_make_event_id(
+                    sequence_id=seq,
+                    entity_type=ENTITY_CLOCK_DISCONTINUITY,
+                    symbol=symbol or "__SYSTEM__",
+                    venue=None,
+                    market_ts_ms=now_wall,
+                    available_ts_ms=now_wall,
+                    run_id=self._run_id,
+                ),
+                entity_type=ENTITY_CLOCK_DISCONTINUITY,
+                symbol=symbol or "__SYSTEM__",
+                venue=None,
+                market_ts_ms=now_wall,
+                received_ts_ms=now_wall,
+                available_ts_ms=now_wall,
+                clock_epoch=self._clock_epoch,
+                timestamp_source="LOCAL_CLOCK",
+                timestamp_reliability="CLOCK_DISCONTINUITY",
+                run_id=self._run_id,
+                config_hash=self._config_hash or None,
+                build_commit=self._build_commit or None,
+                payload={
+                    "wall_delta_ms": int(wall_delta),
+                    "mono_delta_ms": int(mono_delta),
+                    "jump_ms": int(drift_ms),
+                    "new_clock_epoch": int(self._clock_epoch),
+                },
+            )
+            self._enqueue_locked(marker)
+            return marker
+        return None
+
     def reserve_decision_sequence_id(
         self,
         *,
@@ -268,7 +326,8 @@ class CausalMarketDataStore:
         if ts_ms <= 0:
             raise ValueError("decision_ts_ms must be positive")
         with self._lock:
-            self._detect_clock_discontinuity_locked(ts_ms, symbol=symbol, venue=None)
+            # Check real OS wall-clock jump (not cross-thread caller timestamps, P0-5).
+            self._check_local_wall_clock_discontinuity_locked(symbol=symbol)
             self._next_seq += 1
             seq = self._next_seq
             if record_marker:

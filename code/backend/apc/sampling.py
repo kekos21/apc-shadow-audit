@@ -250,7 +250,9 @@ class EntryAnchorSpec:
 def _ceil_ticks(value: Decimal) -> int:
     if not value.is_finite() or value <= 0:
         raise ValueError(f"Expected positive finite tick distance, got {value!r}")
-    return int(math.ceil(float(value)))
+    from decimal import ROUND_CEILING
+
+    return int(value.to_integral_value(rounding=ROUND_CEILING))
 
 
 def compute_e0_stop_ticks(

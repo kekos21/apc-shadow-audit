@@ -18,10 +18,32 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from .types import ClosedCandle, ResearchSnapshot, normalize_timeframe
 
 
+_NON_CRYPTO_TRADFI_SYMBOLS: frozenset[str] = frozenset(
+    {
+        # Equities / ADR perps
+        "AAPLUSDT", "AMDUSDT", "AMZNUSDT", "ARMUSDT", "ASMLUSDT", "AVGOUSDT",
+        "BABAUSDT", "COINUSDT", "CRCLUSDT", "GOOGUSDT", "GOOGLUSDT", "HOODUSDT",
+        "IBMUSDT", "INTCUSDT", "METAUSDT", "MSFTUSDT", "MSTRUSDT", "MUUSDT",
+        "NFLXUSDT", "NVDAUSDT", "ORCLUSDT", "PLTRUSDT", "PYPLUSDT", "RIVNUSDT",
+        "SHOPUSDT", "SKHYNIXUSDT", "SMCIUSDT", "SNDKUSDT", "SNXXUSDT", "SPCXUSDT",
+        "TSLAUSDT", "TSMUSDT", "UBERUSDT",
+        # Equity / sector ETFs & indices
+        "DIAUSDT", "IWMUSDT", "NDXUSDT", "QQQUSDT", "SOXLUSDT", "SOXSUSDT",
+        "SPXUSDT", "SPYUSDT", "SQQQUSDT", "TQQQUSDT", "VIXUSDT",
+        # Commodities / FX / tokenized precious metals
+        "BZUSDT", "CLUSDT", "COPPERUSDT", "DXYUSDT", "EURUSDT", "GBPUSDT",
+        "JPYUSDT", "NGUSDT", "PAXGUSDT", "WTIUSDT", "XAGUSDT", "XAUUSDT",
+        "XAUTUSDT", "XPDUSDT", "XPTUSDT",
+    }
+)
+
+
 def is_synthetic_tradfi_symbol(symbol: str) -> bool:
-    """Detect non-crypto synthetic TradFi perp tickers (e.g. BingX `NC*2USDUSDT`)."""
+    """Detect non-crypto TradFi/equity/ETF/commodity perp tickers (`P0-3`)."""
     s = str(symbol or "").strip().upper()
-    return s.startswith("NC") and "2USDUSDT" in s
+    if s.startswith("NC") and "2USDUSDT" in s:
+        return True
+    return s in _NON_CRYPTO_TRADFI_SYMBOLS
 
 
 @dataclass(frozen=True, slots=True)

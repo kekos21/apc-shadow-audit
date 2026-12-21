@@ -56,7 +56,7 @@ class ShadowBookPolicy:
     taker_fee_bps: Decimal = D("5")
     maker_fee_bps: Decimal = D("2")
     stop_slippage_bps: Decimal = D("8")
-    entry_slippage_bps: Decimal = D("0")
+    entry_slippage_bps: Decimal = D("2")
     max_spread_pct: Decimal = D("0.04")
     max_entry_deviation_pct: Decimal = D("0.20")
     max_basis_pct: Decimal = D("0.08")
@@ -72,7 +72,7 @@ def default_veb_book_policy(
     experiment_id: str = "exp:veb:1.0.0",
     timeframe: str = "1m",
 ) -> ShadowBookPolicy:
-    cfg = VEBConfig()
+    cfg = VEBConfig.for_timeframe(timeframe)
     iv_ms = timeframe_to_ms(timeframe)
     return ShadowBookPolicy(
         book_id="VEB_NATIVE",
@@ -95,7 +95,7 @@ def default_lsr_book_policy(
     experiment_id: str = "exp:lsr:1.0.0",
     timeframe: str = "1m",
 ) -> ShadowBookPolicy:
-    cfg = LSRConfig()
+    cfg = LSRConfig.for_timeframe(timeframe)
     iv_ms = timeframe_to_ms(timeframe)
     return ShadowBookPolicy(
         book_id="LSR_NATIVE",
@@ -274,7 +274,7 @@ class ShadowBookManager:
         with db.connect(self._db_path) as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO apc_research_signals (
+                INSERT INTO apc_research_signals (
                     signal_id, strategy_id, strategy_version, book_id, experiment_id,
                     root_opportunity_id, symbol, direction, reference_exchange,
                     execution_exchange, signal_candle_ts_ms, signal_available_ts_ms,
@@ -286,6 +286,7 @@ class ShadowBookManager:
                     features_json
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(signal_id) DO NOTHING
                 """,
                 (
                     signal_id,
@@ -344,6 +345,20 @@ class ShadowBookManager:
             direction=signal.direction,
         )
         avail_ts = int(signal_available_ts_ms) if signal_available_ts_ms is not None else signal.decision_ts_ms
+
+        # Early idempotency guard (P1-1a): never overwrite or re-reject an already recorded signal.
+        with db.connect(self._db_path) as conn:
+            existing_pos = conn.execute(
+                "SELECT position_id FROM apc_research_positions WHERE signal_id = ?",
+                (sig_id,),
+            ).fetchone()
+            if existing_pos is not None:
+                return {
+                    "opened": False,
+                    "signal_id": sig_id,
+                    "reject_reason": "DUPLICATE_SIGNAL_ID",
+                    "position_id": str(existing_pos["position_id"]),
+                }
 
         def _reject(
             reason: str,
@@ -447,13 +462,14 @@ class ShadowBookManager:
         ):
             return _reject("INVALID_STRUCTURAL_STOP", exec_data=True, exec_elig=True, entry_t=entry_ticks)
 
-        # Common friction & stop economics (RULE 25, #172, #189).
+        # Common friction & stop economics (RULE 25, #172, #189, P1-4 includes spread).
         ok_stop, stop_reason, d_ticks, stop_cost_ticks = check_veb_stop_economics(
             entry_ticks=entry_ticks,
             stop_ticks=stop_ticks,
             taker_fee_bps=policy.taker_fee_bps,
             stop_slippage_bps=policy.stop_slippage_bps,
             min_stop_to_friction_ratio=policy.min_stop_to_friction_ratio,
+            spread_ticks=max(0, int(quote.ask_ticks) - int(quote.bid_ticks)),
         )
         if not ok_stop:
             return _reject(

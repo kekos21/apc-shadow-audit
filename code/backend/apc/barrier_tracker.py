@@ -492,7 +492,9 @@ class ActiveTrajectory:
         for family, px, r_val in family_prices:
             if px is None or r_val is None:
                 continue
-            stop_hit_now = r_val <= -1.0
+            # Trigger stop from raw price hitting the stop level (not fee-shifted r_val, P1-6a).
+            raw_r = _r_from_price(px, 0.0)
+            stop_hit_now = raw_r is not None and raw_r <= -1.0
             if stop_hit_now and family not in self._stop_first_ts_by_family:
                 self._stop_first_ts_by_family[family] = (obs.available_ts_ms, obs.sequence_number)
 

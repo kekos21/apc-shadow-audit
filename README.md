@@ -1,4 +1,4 @@
-# APC Shadow Audit Snapshot (`v1.2.5.10`, commit `0ec4394`)
+# APC Shadow Audit Snapshot (`v1.2.5.11`, commit `05a5196`)
 
 Чистый публичный срез торгового модуля **APC Shadow («Художник» / «Рынок Нарисован»)** и актуальной документации для **нового независимого технического и стратегического аудита**.
 
@@ -6,11 +6,11 @@
 
 ## Текущее состояние (2026-12-21)
 
-- **Версия среза:** `APC v1.2.5.10`, ветка `feat/apc-tg-shadow`, коммит `0ec4394`; синхронизировано с `origin` и VDS (`<VDS_IP>`, `/opt/projects/hudozhnik`).
+- **Версия среза:** `APC v1.2.5.11`, ветка `feat/apc-tg-shadow`, коммит `05a5196`; синхронизировано с `origin` и VDS (`<VDS_IP>`, `/opt/projects/hudozhnik`).
 - **Константы кода:** `APC_VERSION = "1.2.4"` (базовая версия движка), `SIGNAL_MODEL_VERSION = "1.2.1"`, `SCHEMA_VERSION = 17`; версии research-стратегий `VEB v1.0.0` и `LSR v1.0.0`.
 - **БД на VDS:** SQLite мигрирована `v15 → v17`, `PRAGMA integrity_check = ok`; `.env` не перезаписывался.
 - **Что включено на VDS (systemd drop-in `apc-build-commit.conf`):**
-  - `APC_BUILD_COMMIT=0ec4394`, `APC_RESEARCH_MAX_ACTIVE_TRAJECTORIES=16` (`APC:2 / VEB:2 / LSR:2 / dynamic:10`)
+  - `APC_BUILD_COMMIT=05a5196`, `APC_RESEARCH_MAX_ACTIVE_TRAJECTORIES=16` (`APC:2 / VEB:2 / LSR:2 / dynamic:10`)
   - `APC_OPPORTUNITY_TRACKER_ENABLED=true` (исходы `ROOT/E0/E1/E2` + контрфактические траектории)
   - `APC_VEB_ENABLED=true`, `APC_LSR_ENABLED=true` (`15m`, `Universe=50` крипто-перпов с 24h-объёмом `>= $15M`)
   - `APC_VEB_SHADOW_TRADING_ENABLED=true`, `APC_LSR_SHADOW_TRADING_ENABLED=true` (изолированные книги `VEB_NATIVE` / `LSR_NATIVE` по `$1000` + пуш-карточки в Telegram)
@@ -59,9 +59,10 @@
 4. Архитектура runtime wiring (`notifier.py`, `runner.py`, `market_data.py`, `research/runtime.py`) и изоляция research-хуков от `APC BASELINE`.
 5. Судьба `APC 1m` по данным `Gate 3.5A` и готовность к `v1.2.6 Deterministic Replay & Filter Ablation`.
 
-## Исправления `v1.2.5.10` (`0ec4394`) и живой smoke-срез БД (`2026-12-21`, без пользовательских таблиц)
+## Исправления `v1.2.5.11` (`05a5196`) и `v1.2.5.10` (`0ec4394`)
 
-- [`reports/APC_v1.2.5.10_AUDIT_FIXES_AND_LIVE_CHECK_2026-12-21.md`](reports/APC_v1.2.5.10_AUDIT_FIXES_AND_LIVE_CHECK_2026-12-21.md) — **что выявлено и исправлено** по живому аудиту: закрытие рестарт-сирот (`TRUNCATED` + честный `timestamp_reliability`: `4` `TIMESTAMP_RELIABLE` / `5` `TIMESTAMP_UNKNOWN`), live-расчёт `TS reliable` для `ACTIVE`, лимит `APC_RESEARCH_MAX_ACTIVE_TRAJECTORIES=16`, явные `exec-trj` и сноска по `APC Signals`, плюс список того, что осознанно не меняли (`WEEX` Radar, ленивый `VEB_NATIVE`, `E0/E1`).
+- [`reports/APC_v1.2.5.11_AUDIT_REMEDIATION_REPORT_2026-12-21.md`](reports/APC_v1.2.5.11_AUDIT_REMEDIATION_REPORT_2026-12-21.md) — **полный отчёт закрытия P0/P1** независимого аудита (`TradFi`-фильтр `ResearchUniverse`, `signal_close_ticks` в контрфактике, `wall_vs_mono` `CLOCK_DISCONTINUITY`, дедуп и `>15s` guard `E0/E1`, `15m`-профили `VEB`/`LSR`, `RULE 25` паритет трения, `ON CONFLICT DO NOTHING`, `price_scale`, `basis`, `apc_root_opportunities`, raw stop trigger, `funding_usd`, `ROUND_CEILING`).
+- [`reports/APC_v1.2.5.10_AUDIT_FIXES_AND_LIVE_CHECK_2026-12-21.md`](reports/APC_v1.2.5.10_AUDIT_FIXES_AND_LIVE_CHECK_2026-12-21.md) — предыдущий фикс рестарт-сирот, live `TS reliable` и квоты `16`.
 - [`data/apc_only_audit.sqlite3.gz`](data/apc_only_audit.sqlite3.gz) — обновлённая read-only выгрузка **только 19 таблиц `apc_*`** после деплоя `0ec4394` (`888K` в gzip, пользовательские таблицы блока 1 исключены, скан на IP/секреты — `0` совпадений).
 - [`reports/APC_v1.2.5.9_LIVE_TELEMETRY_SNAPSHOT_2026-12-21.md`](reports/APC_v1.2.5.9_LIVE_TELEMETRY_SNAPSHOT_2026-12-21.md) — снимок ДО фикса `0ec4394` (для сравнения).
 - Важно: это ранний smoke-срез (~1ч), **не** статистическое доказательство доходности.

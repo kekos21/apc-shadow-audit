@@ -842,3 +842,144 @@ def test_orphan_recovery_and_live_ts_reliability_in_barriers_report(wiring_db: P
     assert rep_after["trajectories_truncated"] == 2
     assert rep_after["timestamp_reliable_finalized"] == 1
     assert rep_after["timestamp_reliable_count"] == 1
+
+
+def test_v12511_audit_fixes_regression(wiring_db: Path) -> None:
+    """v1.2.5.11: covers P0-3, P0-4, P0-5, P0-6, P0-7, P1-1a, P1-4, P1-6b, P1-6d."""
+    from backend.apc.causal_store import CausalMarketDataStore
+    from backend.apc.research.comparison import format_research_close_card
+    from backend.apc.research.lsr import LSRConfig
+    from backend.apc.research.shadow_book import ShadowBookManager, ShadowBookPolicy, default_veb_book_policy
+    from backend.apc.research.types import Direction, StrategyId, StructuralSignal
+    from backend.apc.research.universe import is_synthetic_tradfi_symbol
+    from backend.apc.research.veb import VEBConfig, check_veb_stop_economics
+    from backend.apc.sampling import StopModelVersion, _ceil_ticks
+
+    # P0-3: TradFi / equity / ETF / commodity excluded; real crypto kept.
+    for bad in ("NVDAUSDT", "TSLAUSDT", "QQQUSDT", "CLUSDT", "XAUUSDT", "XAUTUSDT", "XAGUSDT", "SPCXUSDT", "NCAAPL2USDUSDT"):
+        assert is_synthetic_tradfi_symbol(bad) is True, bad
+    for good in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "1000PEPEUSDT", "INITUSDT", "ONDOUSDT"):
+        assert is_synthetic_tradfi_symbol(good) is False, good
+
+    # P0-7: 15m scaled configs without mutating 1m defaults.
+    assert VEBConfig().max_range_width_pct == Decimal("2.50")
+    assert VEBConfig.for_timeframe("15m").max_range_width_pct == Decimal("6.50")
+    assert VEBConfig.for_timeframe("15m").max_entry_deviation_pct == Decimal("0.80")
+    assert LSRConfig.for_timeframe("15m").max_entry_deviation_pct == Decimal("0.80")
+    assert default_veb_book_policy(timeframe="15m").entry_slippage_bps == Decimal("2")
+
+    # P0-5: interleaved caller timestamps in reserve_decision_sequence_id do NOT emit fake CLOCK_DISCONTINUITY.
+    cs = CausalMarketDataStore(db_path=str(wiring_db))
+    cs.reserve_decision_sequence_id(decision_ts_ms=1_797_872_408_000, symbol="ETHUSDT")
+    cs.reserve_decision_sequence_id(decision_ts_ms=1_797_872_404_803, symbol="HOMEUSDT")
+    assert cs.clock_discontinuity_count == 0
+    assert cs.clock_epoch == 0
+
+    # P0-6: duplicate impulse anchor & late E0/E1 (>15s) rejected honestly.
+    tr = OpportunityTracker(
+        config=OpportunityTrackerConfig(enabled=True, e1_sample_probability=Decimal("1.00")),
+        db_path=str(wiring_db),
+    )
+    t0 = 1_700_000_000_000
+    r1 = tr.register_root_opportunity(
+        primary_event_id="ev-dup-1", symbol="INITUSDT", direction="LONG",
+        registered_market_ts_ms=t0, registered_available_ts_ms=t0,
+        primary_trigger_source="test", reference_exchange="binance",
+    )
+    r2 = tr.register_root_opportunity(
+        primary_event_id="ev-dup-2", symbol="INITUSDT", direction="LONG",
+        registered_market_ts_ms=t0, registered_available_ts_ms=t0,
+        primary_trigger_source="test", reference_exchange="binance",
+    )
+    assert r1 and r2
+    imp1 = build_impulse_hypothesis_id(root_opportunity_id=r1, impulse_open_ts=t0 // 1000, impulse_close_ts=t0 // 1000 + 60, direction="LONG", reference_exchange="binance")
+    imp2 = build_impulse_hypothesis_id(root_opportunity_id=r2, impulse_open_ts=t0 // 1000, impulse_close_ts=t0 // 1000 + 60, direction="LONG", reference_exchange="binance")
+    anc1 = build_causal_entry_anchor(
+        root_opportunity_id=r1, impulse_hypothesis_id=imp1, anchor_type="E1", direction="LONG",
+        anchor_market_ts_ms=t0, anchor_available_ts_ms=t0, decision_ts_ms=t0 + 1000,
+        decision_sequence_id=1, entry_eligible_ts_ms=t0 + 1000, reference_price_ticks=100,
+        initial_stop_ticks=90, reference_exchange="binance", tick_size="0.01", config_hash="c",
+        stop_model_version=StopModelVersion.E1_FIRST_PULLBACK_V1.value,
+    )
+    anc2 = build_causal_entry_anchor(
+        root_opportunity_id=r2, impulse_hypothesis_id=imp2, anchor_type="E1", direction="LONG",
+        anchor_market_ts_ms=t0, anchor_available_ts_ms=t0, decision_ts_ms=t0 + 1000,
+        decision_sequence_id=2, entry_eligible_ts_ms=t0 + 1000, reference_price_ticks=100,
+        initial_stop_ticks=90, reference_exchange="binance", tick_size="0.01", config_hash="c",
+        stop_model_version=StopModelVersion.E1_FIRST_PULLBACK_V1.value,
+    )
+    anc_late = build_causal_entry_anchor(
+        root_opportunity_id=r2, impulse_hypothesis_id=imp2, anchor_type="E1", direction="LONG",
+        anchor_market_ts_ms=t0 + 60_000, anchor_available_ts_ms=t0 + 60_000, decision_ts_ms=t0 + 120_000,
+        decision_sequence_id=3, entry_eligible_ts_ms=t0 + 120_000, reference_price_ticks=100,
+        initial_stop_ticks=90, reference_exchange="binance", tick_size="0.01", config_hash="c",
+        stop_model_version=StopModelVersion.E1_FIRST_PULLBACK_V1.value,
+    )
+    sk = MarketStreamKey(exchange="binance", symbol="INITUSDT", market_type="PERP", data_kind="BEST_QUOTE", stream_generation=1)
+    res1 = tr.register_anchor_and_sample(anchor=anc1, cohort=SamplingCohort.E1_PULLBACK, symbol="INITUSDT", reference_entry_price=1.0, structural_stop_price=0.9, stream_key=sk)
+    res2 = tr.register_anchor_and_sample(anchor=anc2, cohort=SamplingCohort.E1_PULLBACK, symbol="INITUSDT", reference_entry_price=1.0, structural_stop_price=0.9, stream_key=sk)
+    res_late = tr.register_anchor_and_sample(anchor=anc_late, cohort=SamplingCohort.E1_PULLBACK, symbol="INITUSDT", reference_entry_price=1.0, structural_stop_price=0.9, stream_key=sk)
+    assert res1 and res1["capacity_admitted"] == 1
+    assert res2 and res2["capacity_admitted"] == 0 and res2["capacity_rejection_reason"] == "DUPLICATE_IMPULSE_ANCHOR"
+    assert res_late and res_late["capacity_admitted"] == 0 and res_late["capacity_rejection_reason"] == "LATE_ANCHOR_EXCEEDED_15S"
+
+    # P1-4: check_veb_stop_economics includes spread_ticks.
+    _, _, _, cost_no_spread = check_veb_stop_economics(entry_ticks=10000, stop_ticks=9000, spread_ticks=0)
+    _, _, _, cost_with_spread = check_veb_stop_economics(entry_ticks=10000, stop_ticks=9000, spread_ticks=5)
+    assert cost_with_spread == cost_no_spread + 5
+
+    # P1-1a: record_signal ON CONFLICT DO NOTHING preserves position_opened=1.
+    mgr = ShadowBookManager(db_path=str(wiring_db))
+    pol = ShadowBookPolicy(book_id="LSR_NATIVE", strategy_id=StrategyId.LSR, strategy_version="1.0.0", profile_id="LSR_NATIVE", experiment_id="exp")
+    mgr.ensure_book(pol, config_hash="c", now_ts_ms=t0)
+    sig = StructuralSignal(
+        strategy_id=StrategyId.LSR, strategy_version="1.0.0", symbol="BTCUSDT", direction=Direction.LONG,
+        signal_candle_ts_ms=t0, decision_ts_ms=t0, expires_ts_ms=t0 + 45_000,
+        reference_stop_ticks=9900, reference_level_ticks=10000,
+        features=(("signal_close_ticks", "10050"),),
+    )
+    mgr.record_signal(
+        policy=pol, signal=sig, signal_id="rsig:keep", reference_exchange="binance",
+        execution_exchange="binance", signal_available_ts_ms=t0,
+        execution_data_available=True, execution_eligible=True, economically_feasible=True,
+        risk_eligible=True, position_opened=True, counterfactual_tracked=False,
+        reject_reason=None, entry_ticks=10050, market_regime="RANGE",
+    )
+    mgr.record_signal(
+        policy=pol, signal=sig, signal_id="rsig:keep", reference_exchange="binance",
+        execution_exchange=None, signal_available_ts_ms=t0,
+        execution_data_available=False, execution_eligible=False, economically_feasible=False,
+        risk_eligible=False, position_opened=False, counterfactual_tracked=False,
+        reject_reason="SIGNAL_EXPIRED", entry_ticks=None, market_regime="RANGE",
+    )
+    with db.connect(str(wiring_db)) as conn:
+        row = conn.execute("SELECT position_opened, reject_reason FROM apc_research_signals WHERE signal_id='rsig:keep'").fetchone()
+    assert row["position_opened"] == 1 and row["reject_reason"] is None
+
+    # P0-4: counterfactual anchor uses signal_close_ticks (10050), NEVER swept reference_level_ticks (10000).
+    coord = ResearchRuntimeCoordinator(
+        provider=FakeResearchProvider(tickers=[], candles_by_symbol={}, tick_by_symbol={}, quote_by_symbol={}),
+        runner_config=RunnerConfig(),
+        flags=MultiStrategyFeatureFlags(opportunity_tracker_enabled=True, veb_enabled=True, lsr_enabled=True),
+        db_path=str(wiring_db),
+    )
+    coord._track_research_signal_counterfactual(
+        strategy_id=StrategyId.LSR,
+        signal=sig,
+        signal_id="rsig:cf-check",
+        reference_exchange="binance",
+        tick_size=Decimal("0.01"),
+        interval_ms=900_000,
+        now_ms=t0 + 1000,
+        execution_result={"opened": False, "entry_ticks": None, "execution_exchange": "binance"},
+    )
+    with db.connect(str(wiring_db)) as conn:
+        cf_row = conn.execute(
+            "SELECT reference_price_ticks FROM apc_opportunity_anchors WHERE metadata_json LIKE '%rsig:cf-check%'"
+        ).fetchone()
+    assert cf_row is not None and cf_row["reference_price_ticks"] == 10050
+
+    # P1-6b & P1-6d: Funding rendered honestly & pure Decimal ROUND_CEILING.
+    card = format_research_close_card({"strategy_id": "LSR", "direction": "LONG", "symbol": "BTCUSDT", "execution_exchange": "binance", "funding_usd": -0.35}, balance_usd=1000.0)
+    assert "Funding: -0.35" in card
+    assert _ceil_ticks(Decimal("1.00000000000000000001")) == 2
