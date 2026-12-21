@@ -1,28 +1,60 @@
-# APC Shadow Audit Snapshot (`v1.2.4`, commit `67b4a6a`)
+# APC Shadow Audit Snapshot (`v1.2.5.9`, commit `6fb74ef`)
 
-Чистый публичный срез торгового модуля **APC Shadow («Художник» / «Рынок Нарисован»)** и актуальной документации для независимого технического и стратегического аудита.
+Чистый публичный срез торгового модуля **APC Shadow («Художник» / «Рынок Нарисован»)** и актуальной документации для **нового независимого технического и стратегического аудита**.
 
-> Режим: **`STRICT SHADOW ONLY`** — реальные ордера запрещены, `.env` и БД исключены, IP сервера обезличен (`<VDS_IP>`).
+> Режим: **`STRICT SHADOW ONLY`** — реальные ордера запрещены (`TRADING_ENABLED=false`), `.env` и БД исключены, IP сервера и локальные пути обезличены.
 
 ## Текущее состояние (2026-12-21)
-- **Версия кода:** `APC v1.2.4` (`SIGNAL_MODEL_VERSION = 1.2.1`, `SCHEMA_VERSION = 15`), ветка `feat/apc-tg-shadow`, коммит `67b4a6a`.
-- **Выкачен на VDS для Gate 3 (24ч+ наблюдение)** с подтверждённым `LIVE_CONFIG_HASH = 18bd6de05deaab84`.
-- **Подтверждённый `DEPLOYED_BASELINE` (`.env` на VDS):**
-  - `APC_MIN_STOP_TO_FRICTION_RATIO=4.0`, `APC_MAX_ENTRY_DEVIATION_PCT=0.20`, `APC_MAX_QUOTE_AGE_SEC=3`
-  - `APC_MAX_SPREAD_PCT=0.04`, `APC_MAX_VENUE_DESYNC_PCT=0.08`, `APC_MIN_STOP_PCT=0.45`, `APC_MAX_STOP_PCT=3.20`, `APC_MAX_ATR_PCT=2.20`
-  - `APC_EVENT_GRACE_SEC=185`, `APC_ENTRY_TTL_SEC=30`, `APC_MIN_VOL_24H_USD=15000000`, `APC_TRADE_TIMEOUT_SEC=1200`, `APC_MIN_EXECUTION_SCORE=70`
-  - `APC_REFERENCE_EXCHANGES=binance,bybit`, `APC_POLL_INTERVAL_SEC=2`, `APC_FAST_SCAN_INTERVAL_SEC=10`
-- **Фактические расхождения с документацией:** `max_impulse_atr` (`4.5` default vs `6.0` docs) и 2 `CONFIG_PARAMETER_UNUSED` (`max_confirmation_extension_atr=0.45` при формуле `0.55`, `max_target_atr=5.0` при формуле `5.5`).
-- **Что уже поймал и исправил живой Gate 3:**
-  1. `bc7c71b` — ложный `SIGNAL_EXPIRED` на свежих 0s-событиях (`min` → `max` гипотезы импульса в `runner.py`).
-  2. `71df240` — ложные `43` `CANDLE_DELAY_TIMEOUT` для `source="market"` (`next_evaluation_ts` выровнен по `(now // 60) * 60`).
-  3. `67b4a6a` — кэш списка контрактов BingX (`638 KB`, `1h`), negative-кэш `SYMBOL_NOT_FOUND` (`30m`, включая Bitunix `20015`) и классификация WEEX `"Parameter 'symbol' is invalid."` как `SYMBOL_NOT_FOUND`.
+
+- **Версия среза:** `APC v1.2.5.9`, ветка `feat/apc-tg-shadow`, коммит `6fb74ef`; синхронизировано с `origin` и VDS (`<VDS_IP>`, `/opt/projects/hudozhnik`).
+- **Константы кода:** `APC_VERSION = "1.2.4"` (базовая версия движка), `SIGNAL_MODEL_VERSION = "1.2.1"`, `SCHEMA_VERSION = 17`; версии research-стратегий `VEB v1.0.0` и `LSR v1.0.0`.
+- **БД на VDS:** SQLite мигрирована `v15 → v17`, `PRAGMA integrity_check = ok`; `.env` не перезаписывался.
+- **Что включено на VDS (systemd drop-in `apc-build-commit.conf`):**
+  - `APC_BUILD_COMMIT=6fb74ef`
+  - `APC_OPPORTUNITY_TRACKER_ENABLED=true` (исходы `ROOT/E0/E1/E2` + контрфактические траектории)
+  - `APC_VEB_ENABLED=true`, `APC_LSR_ENABLED=true` (`15m`, `Universe=50` крипто-перпов с 24h-объёмом `>= $15M`)
+  - `APC_VEB_SHADOW_TRADING_ENABLED=true`, `APC_LSR_SHADOW_TRADING_ENABLED=true` (изолированные книги `VEB_NATIVE` / `LSR_NATIVE` по `$1000` + пуш-карточки в Telegram)
+  - `APC_RESEARCH_EXECUTION_VENUES=bybit,binance,bingx,bitunix` (живой smoke Bybit/Binance: `status=OK`, `spread=0.0002%`, `basis=0%`, `skew=0ms`; `APC BASELINE` остаётся замороженным на `bingx,bitunix,weex`).
+- **Итог Gate 3 (`a66d16c`, `846` кандидатов → `0` сделок):** инфраструктура чистая (`db_errors=0`, `accounting_errors=0`, `API err=0`, `Eval latency p95=1.17s`). Два узких места `APC BASELINE (1m)`: структурная вилка `Breakout (90) → Pullback (20) → Confirmation (2)` (`rvol >= 1.20` vs `chase_ok <= max(0.55 ATR, 0.25 body)`) и отсев 2 выживших на исполнении (`spread/basis/entry_deviation` на альтах).
+- **Утверждённый вектор развития:**
+  1. Сейчас (сбор 24–48ч): `VEB 15m` и `LSR 15m` ведут теневую торговлю на Bybit/Binance; `OpportunityTracker` копит исходы `ROOT/E0/E1/E2` по всем пробоям/откатам `APC`.
+  2. Контрольная точка 48ч (`Gate 3.5A`) + `v1.2.6` (`Deterministic Replay & Filter Ablation`): по `/apc_barriers` решить судьбу `APC 1m` (перенос на `5m/15m` и/или вход `E1` без вилки `Confirmation`, либо отключение при `Net R <= 0`), по `/apc_strategies`, `/apc_compare`, `/apc_regimes`, `/apc_missed` зафиксировать сильную связку и отсечь убыточные режимы.
+  3. `v1.3.1–v1.4.0`: калибровка исполнения (стакан VWAP + реальные комиссии целевой биржи), заморозка лучшего профиля, `150+` OOS shadow-сделок с `Net Expectancy > 0` и `95% CI > 0`, затем решение владельца о Live.
+- **Статус доказательности:** `TRADING_EDGE: NOT_ESTABLISHED` — экономическая состоятельность цепочки `Аномалия → Импульс → Откат → Подтверждение` остаётся недоказанной до сбора данных и прогона `v1.2.6`.
+
+## Что изменилось с предыдущего среза (`v1.2.4`, `67b4a6a`)
+
+- `v1.2.5` (`3b116e7`): `CausalMarketDataStore`, `sampling.py`, `barrier_tracker.py`, `opportunity_tracker.py`, SQLite `v16` (8 причинных таблиц + `contract_spec_json`), `/apc_barriers`, Gate 3 `#101–135`, 20 поправок внешнего аудита Astra.
+- `v1.2.5.1` (`dd9b11b`): `ResearchUniverse`, `SharedCandleCache`, `FeatureStore`, `classify_market_regime`.
+- `v1.2.5.2` (`fc189af`): `VEB v1.0.0`, `LSR v1.0.0`, `feasibility_audit.py` (`P0-5`).
+- `v1.2.5.3` (`a7f6fe6`): SQLite `v17` (5 изолированных таблиц `apc_research_*`), `ShadowBookManager`, `MultiStrategyRouter` + `StrategyQuotaAllocator` (`P0-1`).
+- `v1.2.5.4` (`31b4553`): `comparison.py` (`Common Equal-Risk Benchmark`, режимы, карточки VEB/LSR), 6 Telegram-команд, тесты `#136–195` + 14-поз. стресс-тест (`P0-4`).
+- `v1.2.5.5` (`4148689`): runtime wiring `ResearchRuntimeCoordinator` в `APCShadowRunner`/`APCBackgroundWorker`, 8 сквозных тестов.
+- `v1.2.5.6` (`710b02f`): multi-TF VEB/LSR (дефолт `15m`), 4ч holding cap, TradFi-фильтр, лимит 50 монет, поток `apc-research-worker`.
+- `v1.2.5.7` (`a299267`): retry 15m-баров до TTL, `ThreadPoolExecutor(4)` + `sym_eval_ms` + TTL (`20/30/45s`), фикс двойного `contract_multiplier`, `LSR TP2 <= opposite_edge`, `max_entry_deviation_pct` + спред (`0.04/0.06/0.08%`).
+- `v1.2.5.8` (`156f4a6`): поддержка `binance` и `bybit` в `APCMarketDataProvider` (`exchangeInfo`/`instruments-info` кэш, `bookTicker`/`tickers`, single-call self-ref sync) и изолированный env `APC_RESEARCH_EXECUTION_VENUES` для `VEB/LSR`.
+- `v1.2.5.9` (`6fb74ef`): хотфикс `_quote_exchange_ts_ms` (парсинг `row/payload` для `TIMESTAMP_RELIABLE` в `apc_trajectory_points`) + проброс `entry_ticks`/`execution_exchange` из `_reject` в контрфактический якорь `OpportunityTracker`.
 
 ## Структура репозитория
-- `docs/` — утверждённая дорожная карта `APC_MASTER_ROADMAP_v2.md` (`v1.2.4 → v1.4.0`), `APC_ENGINEERING_RULES.md` (`RULE 01..20`), `CONTEXT.md`, `task_plan.md`, `AGENTS.md`, `GEMINI.md`.
-- `reports/` — отчёты приёмки `v1.2.2` → `v1.2.4-b`.
-- `code/backend/apc/` — полный исходный код стратегии (`engine.py`, `lifecycle.py`, `runner.py`, `market_data.py`, `storage.py`, `diagnostics.py`, `economics.py`, `accounting_invariants.py`, `effective_config.py`, `tg_views.py`, `notifier.py`, `__init__.py`).
-- `code/backend/db.py` — схема SQLite (`SCHEMA_VERSION = 15`) и миграции.
+
+- `docs/` — `APC_MASTER_ROADMAP_v2.md`, `APC_ENGINEERING_RULES.md` (`RULE 01..20`), `APC_MULTI_STRATEGY_RESEARCH_SPEC.md`, `APC_v1.2.5_DATA_CONTRACT.md`, `APC_v1.2.5_SAMPLING_SPEC.md`, `APC_v1.2.5_RESOURCE_BUDGET.md`, `CONTEXT.md`, `task_plan.md`, `AGENTS.md`, `GEMINI.md`.
+- `reports/` — отчёты приёмки `v1.2.2` → `v1.2.5.5`, мульти-стратегии, план Gate 3A и полная расшифровка внешнего аудита Astra (`v1.2.5_External_Audit_Astra_2026-12-21.md`).
+- `code/backend/apc/` — полный исходный код стратегии: `engine.py`, `lifecycle.py`, `runner.py`, `market_data.py`, `storage.py`, `diagnostics.py`, `economics.py`, `accounting_invariants.py`, `effective_config.py`, `tg_views.py`, `notifier.py`, `__init__.py`, `causal_store.py`, `sampling.py`, `barrier_tracker.py`, `opportunity_tracker.py`.
+- `code/backend/apc/research/` — `__init__.py`, `types.py`, `universe.py`, `feature_store.py`, `veb.py`, `lsr.py`, `feasibility_audit.py`, `shadow_book.py`, `signal_router.py`, `comparison.py`, `runtime.py`.
+- `code/backend/db.py` — схема SQLite (`SCHEMA_VERSION = 17`) и миграции.
 - `code/bot/main.py` — роутинг Telegram-команд (`/apc_*`).
-- `code/tests/` — все автотесты APC и 16 эталонных JSON-кейсов Golden Master (`tests/apc/golden/`).
+- `code/tests/` — автотесты APC (`tests/test_apc_*.py`, `tests/apc/*.py`) и 16 эталонных JSON-кейсов Golden Master (`tests/apc/golden/`).
 - `code/.env.example`, `code/requirements.txt` — шаблон конфигурации и зависимости.
+
+## Безопасность публичного среза
+
+- Исключены `.env`, `data/`, `*.db`, `*.sqlite*`, секреты и ключи; VDS IP заменён на `<VDS_IP>`, локальные `file:///...` пути очищены.
+- Рабочий репозиторий `tradingai-app` и боевой VDS не изменялись — срез собран в отдельной папке `~/apc-shadow-audit`.
+
+## Фокус для нового аудита
+
+1. Корректность причинного контура (`CausalMarketDataStore`, `sampling.py`, `barrier_tracker.py`, `opportunity_tracker.py`) и отсутствие смещения выборки/утечек будущего.
+2. Валидность VEB/LSR (`15m`), их структурных уровней, TP/SL, cooldown/holding cap, фильтров и квот `StrategyQuotaAllocator`.
+3. Честность `ShadowBookManager`/`ResearchRuntimeCoordinator`: котировки, спред/базис, `entry_deviation`, комиссии, одинаковый `$1000` риск и сравнение с `Common Benchmark`.
+4. Архитектура runtime wiring (`notifier.py`, `runner.py`, `market_data.py`, `research/runtime.py`) и изоляция research-хуков от `APC BASELINE`.
+5. Судьба `APC 1m` по данным `Gate 3.5A` и готовность к `v1.2.6 Deterministic Replay & Filter Ablation`.

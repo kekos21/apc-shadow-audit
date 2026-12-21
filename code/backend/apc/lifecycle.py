@@ -1332,6 +1332,7 @@ def evaluate_venue_execution(
             qty_step=float(meta.qty_step),
             min_qty=float(meta.min_qty),
             max_leverage=float(max_leverage),
+            contract_multiplier=float(meta.contract_multiplier),
         )
     from .engine import analyze
 
@@ -1375,7 +1376,12 @@ def evaluate_venue_execution(
             latency_score_ms=latency_score_ms,
         )
     qty = Decimal(plan.total_steps) * meta.qty_step
-    notional = qty * entry_price
+    mult_dec = (
+        meta.contract_multiplier
+        if meta.contract_multiplier is not None and meta.contract_multiplier > 0
+        else Decimal("1")
+    )
+    notional = qty * entry_price * mult_dec
     actual_risk = Decimal(str(plan.actual_risk_usd or 0.0))
     if qty <= 0 or actual_risk <= 0:
         return _reject_venue(

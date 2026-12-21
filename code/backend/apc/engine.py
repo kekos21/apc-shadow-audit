@@ -168,6 +168,10 @@ class Quote:
     spread_pct_raw: Optional[Decimal] = None
     exchange_ts_ms: Optional[int] = None
     quote_age_ms: Optional[int] = None
+    timestamp_source: Optional[str] = None
+    timestamp_reliability: Optional[str] = None
+    request_sent_ts_ms: Optional[int] = None
+    response_received_ts_ms: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -271,6 +275,7 @@ class LotSpec:
     qty_step: float = 0.0001
     min_qty: float = 0.0001
     max_leverage: Optional[float] = None
+    contract_multiplier: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -700,6 +705,7 @@ def build_trade_plan(
     qty_step: float,
     min_qty: float,
     max_leverage: Optional[float] = None,
+    contract_multiplier: float = 1.0,
     config: Config = Config(),
 ) -> TradePlan:
     """Build a deterministic integer-step lot plan for a signal.
@@ -707,10 +713,25 @@ def build_trade_plan(
     Quantity is rounded down to whole ``qty_step`` increments and split with
     :func:`allocate_leg_steps`. ``lot_step_distortion`` is raised when the
     discretised risk deviates from the target risk by more than 25%.
+    ``contract_multiplier`` scales base-asset units per 1 contract (distinct
+    from symbol price scaling such as 1000PEPE).
     """
     profile = risk_profile_for_grade(grade, config)
     target_risk_usd = max(0.0, float(equity_usd) * profile.risk_pct / 100.0)
-    risk_per_unit = (int(stop_ticks) + int(cost_stop_ticks)) * float(tick_size)
+    mult = float(contract_multiplier)
+    if not math.isfinite(mult) or mult <= 0:
+        return TradePlan(
+            risk_pct=profile.risk_pct,
+            risk_profile=profile.profile,
+            want_runner=profile.want_runner,
+            total_steps=0,
+            min_order_steps=max(1, int(math.ceil(min_qty / qty_step))) if qty_step > 0 else 1,
+            lot_split_degraded=True,
+            lot_step_distortion=True,
+            target_risk_usd=target_risk_usd,
+            actual_risk_usd=0.0,
+        )
+    risk_per_unit = (int(stop_ticks) + int(cost_stop_ticks)) * float(tick_size) * mult
     if risk_per_unit <= 0 or qty_step <= 0 or target_risk_usd <= 0:
         return TradePlan(
             risk_pct=profile.risk_pct,
@@ -731,7 +752,7 @@ def build_trade_plan(
         and float(tick_size) > 0
     ):
         max_notional = float(equity_usd) * float(max_leverage)
-        max_qty = max_notional / (int(entry_ticks) * float(tick_size))
+        max_qty = max_notional / (int(entry_ticks) * float(tick_size) * mult)
         raw_qty = min(raw_qty, max_qty)
     total_steps = int(raw_qty // qty_step)
     min_order_steps = max(1, int(math.ceil(min_qty / qty_step)))
@@ -1274,6 +1295,9 @@ def analyze(
                             if lot_spec.get("max_leverage") is not None
                             else None
                         ),
+                        contract_multiplier=float(
+                            lot_spec.get("contract_multiplier", 1.0)
+                        ),
                     )
                 except (KeyError, TypeError, ValueError):
                     spec = None
@@ -1288,6 +1312,7 @@ def analyze(
                     qty_step=spec.qty_step,
                     min_qty=spec.min_qty,
                     max_leverage=spec.max_leverage,
+                    contract_multiplier=spec.contract_multiplier,
                     config=config,
                 )
 

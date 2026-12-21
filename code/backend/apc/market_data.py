@@ -53,6 +53,7 @@ WEEX_24H_TICKER_URL = f"{WEEX_BASE_URL}/capi/v3/market/ticker/24hr"
 
 SUPPORTED_EXCHANGES = ("weex", "bingx", "bitunix")
 REFERENCE_EXCHANGES = ("binance", "bybit")
+EXECUTION_CAPABLE_EXCHANGES = SUPPORTED_EXCHANGES + REFERENCE_EXCHANGES
 _HEALTH_VENUES = ("binance", "bybit", "bingx", "bitunix", "weex")
 _REFERENCE_BREAKER_SEC = 900
 _REFERENCE_BREAKER_STATUSES = frozenset({403, 418, 429, 451})
@@ -130,6 +131,9 @@ class VenueQuoteSnapshot:
     clock_offset_ms: Optional[int]
     timestamp_source: str
     timestamp_reliability: str
+    local_receipt_age_ms: Optional[int] = None
+    exchange_quote_age_ms: Optional[int] = None
+    clock_uncertainty_ms: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -182,6 +186,7 @@ class ContractMeta:
             tick_size=float(effective_tick),
             qty_step=float(self.qty_step),
             min_qty=float(self.min_qty),
+            contract_multiplier=float(self.contract_multiplier),
         )
 
 
@@ -787,11 +792,28 @@ def classify_scale_and_mapping(
     return REJECT_INVALID_SYMBOL_MAPPING
 
 
+def _interval_to_sec(interval: str) -> int:
+    normalized = str(interval or "1m").strip().lower()
+    if normalized in ("1m", "1"):
+        return 60
+    if normalized in ("5m", "5"):
+        return 300
+    if normalized in ("15m", "15"):
+        return 900
+    if normalized in ("1h", "60m", "60"):
+        return 3600
+    return 60
+
+
 def _reference_interval(ref_exchange: str, interval: str) -> str:
     normalized = str(interval or "1m").strip().lower()
     if ref_exchange == "bybit":
         if normalized in ("1m", "1"):
             return "1"
+        if normalized in ("5m", "5"):
+            return "5"
+        if normalized in ("15m", "15"):
+            return "15"
         if normalized in ("1h", "60m", "60"):
             return "60"
         return normalized
@@ -1006,6 +1028,122 @@ def _percentile_value(values: Sequence[float], pct: float) -> Optional[float]:
     return ordered[lower] + (ordered[upper] - ordered[lower]) * weight
 
 
+def reevaluate_synchronized_quote_at(
+    sync_result: SynchronizedQuoteResult,
+    *,
+    eval_now_ms: int,
+    max_ref_age_ms: int = 2000,
+    max_exec_age_ms: int = 1500,
+    max_skew_ms: int = 1000,
+    basis_threshold_pct: Optional[Decimal] = None,
+    require_reliable_timestamps: bool = False,
+    max_future_drift_ms: int = 2000,
+) -> SynchronizedQuoteResult:
+    """Re-evaluate an already fetched SynchronizedQuoteResult at a later decision time.
+
+    Recomputes quote_age_ms for both ref_quote and exec_quote against ``eval_now_ms``
+    (preserving exchange_event_ts_ms or conservative request_sent_ts_ms intervals)
+    and re-runs ``evaluate_synchronized_quotes`` with identical thresholds.
+    """
+    now_ms = int(eval_now_ms)
+    threshold = (
+        basis_threshold_pct
+        if basis_threshold_pct is not None
+        else sync_result.basis_threshold_pct
+    )
+
+    def _reage(snap: Optional[VenueQuoteSnapshot]) -> Optional[VenueQuoteSnapshot]:
+        if snap is None:
+            return None
+        if snap.exchange_event_ts_ms is not None:
+            raw_age = now_ms - int(snap.exchange_event_ts_ms)
+            if raw_age < -int(max_future_drift_ms):
+                return None
+            age_ms = 0 if raw_age < 0 else raw_age
+            offset_ms: Optional[int] = raw_age
+            exchange_age_ms: Optional[int] = (
+                age_ms if snap.timestamp_reliability != TS_UNKNOWN else None
+            )
+        else:
+            age_ms = max(0, now_ms - int(snap.request_sent_ts_ms))
+            offset_ms = None
+            exchange_age_ms = None
+        local_receipt_age = max(0, now_ms - int(snap.response_received_ts_ms))
+        return VenueQuoteSnapshot(
+            venue=snap.venue,
+            symbol=snap.symbol,
+            api_symbol=snap.api_symbol,
+            bid_raw=snap.bid_raw,
+            ask_raw=snap.ask_raw,
+            mid_raw=snap.mid_raw,
+            spread_pct_raw=snap.spread_pct_raw,
+            bid_ticks=snap.bid_ticks,
+            ask_ticks=snap.ask_ticks,
+            spread_ticks=snap.spread_ticks,
+            exchange_event_ts_ms=snap.exchange_event_ts_ms,
+            request_sent_ts_ms=snap.request_sent_ts_ms,
+            response_received_ts_ms=snap.response_received_ts_ms,
+            network_rtt_ms=snap.network_rtt_ms,
+            quote_age_ms=age_ms,
+            clock_offset_ms=offset_ms,
+            timestamp_source=snap.timestamp_source,
+            timestamp_reliability=snap.timestamp_reliability,
+            local_receipt_age_ms=local_receipt_age,
+            exchange_quote_age_ms=exchange_age_ms,
+            clock_uncertainty_ms=(
+                snap.network_rtt_ms if exchange_age_ms is None else max(0, snap.network_rtt_ms // 2)
+            ),
+        )
+
+    if sync_result.status != SYNC_OK and sync_result.exec_quote is None:
+        return sync_result
+    reaged_ref = _reage(sync_result.ref_quote)
+    reaged_exec = _reage(sync_result.exec_quote)
+    res = evaluate_synchronized_quotes(
+        ref_quote=reaged_ref,
+        exec_quote=reaged_exec,
+        reference_exchange=sync_result.reference_exchange,
+        reference_symbol=sync_result.reference_symbol,
+        execution_exchange=sync_result.execution_exchange,
+        execution_symbol=sync_result.execution_symbol,
+        price_scale=sync_result.price_scale,
+        max_ref_age_ms=max_ref_age_ms,
+        max_exec_age_ms=max_exec_age_ms,
+        max_skew_ms=max_skew_ms,
+        basis_threshold_pct=threshold,
+        require_reliable_timestamps=require_reliable_timestamps,
+    )
+    # Preserve SYNC_OK for execution-only synthetic quotes (no reference exchange
+    # configured) when the execution quote itself passed all re-aged checks.
+    if (
+        sync_result.status == SYNC_OK
+        and sync_result.ref_quote is None
+        and sync_result.reference_exchange is None
+        and res.status == SYNC_REFERENCE_UNAVAILABLE
+        and res.reject_reason is None
+    ):
+        return SynchronizedQuoteResult(
+            status=SYNC_OK,
+            reject_reason=None,
+            reference_exchange=res.reference_exchange,
+            reference_symbol=res.reference_symbol,
+            execution_exchange=res.execution_exchange,
+            execution_symbol=res.execution_symbol,
+            price_scale=res.price_scale,
+            ref_quote=res.ref_quote,
+            exec_quote=res.exec_quote,
+            ref_mid_scaled=sync_result.ref_mid_scaled,
+            exec_mid_raw=res.exec_mid_raw,
+            signed_basis_pct=sync_result.signed_basis_pct,
+            abs_basis_pct=sync_result.abs_basis_pct,
+            spread_pct_raw=res.spread_pct_raw,
+            spread_ticks=res.spread_ticks,
+            quote_time_skew_ms=res.quote_time_skew_ms,
+            basis_threshold_pct=res.basis_threshold_pct,
+        )
+    return res
+
+
 class APCMarketDataProvider:
     """Public market-data access for APC: contract specs, closed 1m candles, best quote."""
 
@@ -1014,17 +1152,29 @@ class APCMarketDataProvider:
         timeout_sec: float = 4.5,
         spec_ttl_sec: int = 3600,
         http_client: Optional[httpx.Client] = None,
-        clock_ms_fn: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
+        monitor_http_client: Optional[httpx.Client] = None,
+        clock_ms_fn: Optional[Callable[[], int]] = None,
+        monotonic_fn: Optional[Callable[[], float]] = None,
     ) -> None:
         self.timeout_sec = float(timeout_sec)
         self.spec_ttl_sec = int(spec_ttl_sec)
         self._http_client = http_client
+        self._monitor_http_client = monitor_http_client
         self._owned_client: Optional[httpx.Client] = None
+        self._owned_monitor_client: Optional[httpx.Client] = None
         self._cache: dict[tuple[str, str], ContractMeta] = {}
         self._missing_meta_cache: dict[tuple[str, str], tuple[int, str]] = {}
         self._bingx_contracts_cache: Optional[tuple[int, list[dict[str, Any]]]] = None
+        self._binance_contracts_cache: Optional[tuple[int, list[dict[str, Any]]]] = None
+        self._bybit_contracts_cache: Optional[tuple[int, list[dict[str, Any]]]] = None
         self._lock = threading.Lock()
-        self._clock_ms = clock_ms_fn
+        self._has_custom_clock = clock_ms_fn is not None
+        self._clock_ms = (
+            clock_ms_fn
+            if clock_ms_fn is not None
+            else (lambda: time.time_ns() // 1_000_000)
+        )
+        self._monotonic = monotonic_fn if monotonic_fn is not None else time.monotonic
         self._executor_lock = threading.Lock()
         self._quote_executor: Optional[ThreadPoolExecutor] = None
         # Negative cache / circuit breaker for public reference feeds.
@@ -1124,6 +1274,34 @@ class APCMarketDataProvider:
             }
         return result
 
+    def _resolve_post_io_now_ms(
+        self,
+        explicit_now_ms: Optional[int],
+        *,
+        clock_before_ms: int,
+        clock_after_ms: int,
+        received_timestamps_ms: Sequence[Optional[int]] = (),
+    ) -> int:
+        """Compute common post-I/O evaluation time without mixing wall/test epochs."""
+        valid_received = [
+            int(ts) for ts in received_timestamps_ms if ts is not None and int(ts) > 0
+        ]
+        if explicit_now_ms is None:
+            return max([int(clock_after_ms), *valid_received])
+        base_ms = int(explicit_now_ms)
+        elapsed_ms = max(0, int(clock_after_ms) - int(clock_before_ms))
+        candidates = [base_ms, base_ms + elapsed_ms]
+        epoch_window_ms = 86_400_000
+        if (
+            self._has_custom_clock
+            and abs(int(clock_after_ms) - base_ms) <= epoch_window_ms
+        ):
+            candidates.append(int(clock_after_ms))
+        for r_ts in valid_received:
+            if abs(r_ts - base_ms) <= epoch_window_ms:
+                candidates.append(r_ts)
+        return max(candidates)
+
     def _get_quote_executor(self) -> ThreadPoolExecutor:
         with self._executor_lock:
             executor = self._quote_executor
@@ -1139,6 +1317,13 @@ class APCMarketDataProvider:
     def _exchange(exchange: str) -> str:
         ex = str(exchange or "").strip().lower()
         if ex not in SUPPORTED_EXCHANGES:
+            raise MarketDataError("UNSUPPORTED_EXCHANGE", f"Unsupported exchange: {exchange!r}.")
+        return ex
+
+    @staticmethod
+    def _execution_or_reference_exchange(exchange: str) -> str:
+        ex = str(exchange or "").strip().lower()
+        if ex not in EXECUTION_CAPABLE_EXCHANGES:
             raise MarketDataError("UNSUPPORTED_EXCHANGE", f"Unsupported exchange: {exchange!r}.")
         return ex
 
@@ -1161,8 +1346,27 @@ class APCMarketDataProvider:
                 )
             return self._owned_client
 
+    def _get_owned_monitor_client(self) -> httpx.Client:
+        with self._lock:
+            if self._owned_monitor_client is None or self._owned_monitor_client.is_closed:
+                self._owned_monitor_client = httpx.Client(
+                    timeout=self.timeout_sec,
+                    follow_redirects=True,
+                    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                )
+            return self._owned_monitor_client
+
     @contextmanager
-    def _client(self) -> Iterator[httpx.Client]:
+    def _client(self, *, priority: str = "default") -> Iterator[httpx.Client]:
+        if priority == "monitor":
+            if self._monitor_http_client is not None:
+                yield self._monitor_http_client
+                return
+            if self._http_client is not None:
+                yield self._http_client
+                return
+            yield self._get_owned_monitor_client()
+            return
         if self._http_client is not None:
             yield self._http_client
             return
@@ -1177,7 +1381,9 @@ class APCMarketDataProvider:
         with self._lock:
             owned = self._owned_client
             self._owned_client = None
-        clients = [owned, self._http_client]
+            owned_mon = self._owned_monitor_client
+            self._owned_monitor_client = None
+        clients = [owned, owned_mon, self._http_client, self._monitor_http_client]
         for client in clients:
             if client is None:
                 continue
@@ -1274,7 +1480,7 @@ class APCMarketDataProvider:
         symbol: str,
         now_ts: Optional[int] = None,
     ) -> ContractMeta:
-        ex = self._exchange(exchange)
+        ex = self._execution_or_reference_exchange(exchange)
         compact = _normalize_symbol(symbol)
         now = self._now(now_ts)
         cache_key = (ex, compact)
@@ -1321,6 +1527,90 @@ class APCMarketDataProvider:
                 rows = _rows_from_payload(payload, keys=_SPEC_KEYS)
                 with self._lock:
                     self._bingx_contracts_cache = (now, rows)
+        elif exchange == "binance":
+            rows = None
+            with self._lock:
+                cached_binance = self._binance_contracts_cache
+                if cached_binance is not None and now - cached_binance[0] < self.spec_ttl_sec:
+                    rows = cached_binance[1]
+            if rows is None:
+                payload = self._get_json(client, BINANCE_EXCHANGE_INFO_URL)
+                _check_error_code(payload)
+                raw_syms = payload.get("symbols") if isinstance(payload, dict) else []
+                parsed_rows: list[dict[str, Any]] = []
+                if isinstance(raw_syms, list):
+                    for item in raw_syms:
+                        if not isinstance(item, dict) or not item.get("symbol"):
+                            continue
+                        status = str(item.get("status") or "").upper()
+                        if status and status != "TRADING":
+                            continue
+                        ctype = str(item.get("contractType") or "").upper()
+                        if ctype and ctype != "PERPETUAL":
+                            continue
+                        flat: dict[str, Any] = {
+                            "symbol": item["symbol"],
+                            "pricePrecision": item.get("pricePrecision"),
+                            "quantityPrecision": item.get("quantityPrecision"),
+                        }
+                        for flt in item.get("filters") or ():
+                            if not isinstance(flt, dict):
+                                continue
+                            ftype = str(flt.get("filterType") or "").upper()
+                            if ftype == "PRICE_FILTER" and flt.get("tickSize") is not None:
+                                flat["tickSize"] = flt["tickSize"]
+                            elif ftype == "LOT_SIZE":
+                                if flt.get("stepSize") is not None:
+                                    flat["stepSize"] = flt["stepSize"]
+                                if flt.get("minQty") is not None:
+                                    flat["minQty"] = flt["minQty"]
+                            elif ftype == "MIN_NOTIONAL" and flt.get("notional") is not None:
+                                flat["minNotional"] = flt["notional"]
+                        parsed_rows.append(flat)
+                rows = parsed_rows
+                with self._lock:
+                    self._binance_contracts_cache = (now, rows)
+        elif exchange == "bybit":
+            rows = None
+            with self._lock:
+                cached_bybit = self._bybit_contracts_cache
+                if cached_bybit is not None and now - cached_bybit[0] < self.spec_ttl_sec:
+                    rows = cached_bybit[1]
+            if rows is None:
+                parsed_rows = []
+                cursor = ""
+                for _ in range(5):
+                    params: dict[str, Any] = {"category": "linear", "limit": 1000}
+                    if cursor:
+                        params["cursor"] = cursor
+                    payload = self._get_json(client, BYBIT_INSTRUMENTS_URL, params)
+                    _check_error_code(payload)
+                    result = payload.get("result") if isinstance(payload, dict) else None
+                    items = result.get("list") if isinstance(result, dict) else []
+                    if isinstance(items, list):
+                        for item in items:
+                            if not isinstance(item, dict) or not item.get("symbol"):
+                                continue
+                            status = str(item.get("status") or "").lower()
+                            if status and status != "trading":
+                                continue
+                            pf = item.get("priceFilter") if isinstance(item.get("priceFilter"), dict) else {}
+                            lf = item.get("lotSizeFilter") if isinstance(item.get("lotSizeFilter"), dict) else {}
+                            parsed_rows.append(
+                                {
+                                    "symbol": item["symbol"],
+                                    "tickSize": pf.get("tickSize"),
+                                    "qtyStep": lf.get("qtyStep"),
+                                    "minOrderQty": lf.get("minOrderQty"),
+                                    "minNotionalValue": lf.get("minNotionalValue"),
+                                }
+                            )
+                    cursor = str(result.get("nextPageCursor") or "").strip() if isinstance(result, dict) else ""
+                    if not cursor:
+                        break
+                rows = parsed_rows
+                with self._lock:
+                    self._bybit_contracts_cache = (now, rows)
         elif exchange == "weex":
             payload = self._get_json(
                 client, WEEX_EXCHANGE_INFO_URL, {"symbol": compact}
@@ -1445,6 +1735,35 @@ class APCMarketDataProvider:
         request_limit: int,
         interval: str = "1m",
     ) -> list[Any]:
+        if exchange == "binance":
+            payload = self._get_json(
+                client, BINANCE_BOOK_TICKER_URL, {"symbol": meta.raw_symbol}
+            )
+            _check_error_code(payload)
+            if isinstance(payload, dict) and _extract_bid_ask_from_row(payload) is not None:
+                return payload, _pick(payload, _TIMESTAMP_KEYS)
+            rows = _rows_from_payload(payload, keys=_QUOTE_KEYS)
+            row = _select_symbol_row(rows, meta.symbol)
+            if row is None:
+                return {}, None
+            return row, _pick(row, _TIMESTAMP_KEYS)
+
+        if exchange == "bybit":
+            payload = self._get_json(
+                client,
+                BYBIT_TICKERS_URL,
+                {"category": "linear", "symbol": meta.raw_symbol},
+            )
+            _check_error_code(payload)
+            rows = _rows_from_payload(payload, keys=_QUOTE_KEYS)
+            row = _select_symbol_row(rows, meta.symbol)
+            if row is None:
+                return {}, None
+            ts = _pick(row, _TIMESTAMP_KEYS)
+            if ts is None and isinstance(payload, dict):
+                ts = _pick(payload, _PAYLOAD_SERVER_TS_KEYS)
+            return row, ts
+
         if exchange == "weex":
             base, quote = _split_pair(meta.symbol)
             candidates: list[str] = []
@@ -1802,10 +2121,12 @@ class APCMarketDataProvider:
         rows: list[Any],
         cutoff_sec: int,
         limit: int,
+        interval_sec: int = 60,
     ) -> list[RawCandle]:
         candles_by_ts: dict[int, RawCandle] = {}
+        iv = max(60, int(interval_sec))
         for row in rows or []:
-            parsed = _parse_raw_kline_row(row, interval_sec=60)
+            parsed = _parse_raw_kline_row(row, interval_sec=iv)
             if parsed is None:
                 continue
             if parsed.ts > int(cutoff_sec):
@@ -1817,10 +2138,11 @@ class APCMarketDataProvider:
             return []
         return ordered[-lim:]
 
-    def fetch_reference_raw_1m_candles(
+    def fetch_reference_raw_candles(
         self,
         symbol: str,
         *,
+        interval: str = "1m",
         limit: int = 32,
         now_ts: Optional[int] = None,
         reference_exchanges: Sequence[str] = REFERENCE_EXCHANGES,
@@ -1828,9 +2150,11 @@ class APCMarketDataProvider:
         strict_reference_continuity: bool = False,
         fallback_exchanges: Sequence[str] = ("bingx", "bitunix", "weex"),
     ) -> tuple[str, str, list[RawCandle]]:
-        """Fetch closed raw Decimal 1m candles on a reference feed (>=30 by default)."""
+        """Fetch closed raw Decimal candles for `1m`/`5m`/`15m`/`1h` on a reference feed."""
         now = self._now(now_ts)
         lim = int(limit)
+        iv_str = str(interval or "1m").strip().lower()
+        iv_sec = _interval_to_sec(iv_str)
         compact = _normalize_symbol(symbol)
         preferred = (
             str(preferred_reference).strip().lower()
@@ -1879,7 +2203,7 @@ class APCMarketDataProvider:
                 try:
                     with self._client() as client:
                         rows = self._fetch_reference_klines_rows(
-                            client, ref, ref_symbol, "1m", request_limit
+                            client, ref, ref_symbol, iv_str, request_limit
                         )
                 except MarketDataError as exc:
                     self._trip_reference_breaker_if_needed(ref, exc, now)
@@ -1892,7 +2216,7 @@ class APCMarketDataProvider:
                         ) from exc
                     ref_failed_hard = True
                     break
-                raw_candles = self._raw_candles_from_rows(rows, now, lim)
+                raw_candles = self._raw_candles_from_rows(rows, now, lim, interval_sec=iv_sec)
                 if not raw_candles:
                     continue
                 with self._lock:
@@ -1924,9 +2248,9 @@ class APCMarketDataProvider:
                 meta = self.get_contract_meta(ex, compact, now_ts=now)
                 with self._client() as client:
                     rows = self._fetch_kline_rows(
-                        client, ex, meta, request_limit, "1m"
+                        client, ex, meta, request_limit, iv_str
                     )
-                raw_candles = self._raw_candles_from_rows(rows, now, lim)
+                raw_candles = self._raw_candles_from_rows(rows, now, lim, interval_sec=iv_sec)
                 if raw_candles:
                     return ex, meta.symbol, raw_candles
             except MarketDataError:
@@ -1935,7 +2259,30 @@ class APCMarketDataProvider:
                 continue
         raise MarketDataError(
             "REFERENCE_UNAVAILABLE",
-            f"No raw 1m candles available for {compact} on reference or fallback venues.",
+            f"No raw {iv_str} candles available for {compact} on reference or fallback venues.",
+        )
+
+    def fetch_reference_raw_1m_candles(
+        self,
+        symbol: str,
+        *,
+        limit: int = 32,
+        now_ts: Optional[int] = None,
+        reference_exchanges: Sequence[str] = REFERENCE_EXCHANGES,
+        preferred_reference: Optional[str] = None,
+        strict_reference_continuity: bool = False,
+        fallback_exchanges: Sequence[str] = ("bingx", "bitunix", "weex"),
+    ) -> tuple[str, str, list[RawCandle]]:
+        """Fetch closed raw Decimal 1m candles on a reference feed (>=30 by default)."""
+        return self.fetch_reference_raw_candles(
+            symbol,
+            interval="1m",
+            limit=limit,
+            now_ts=now_ts,
+            reference_exchanges=reference_exchanges,
+            preferred_reference=preferred_reference,
+            strict_reference_continuity=strict_reference_continuity,
+            fallback_exchanges=fallback_exchanges,
         )
 
     @staticmethod
@@ -2084,7 +2431,8 @@ class APCMarketDataProvider:
             ex = self._exchange(venue)
             if ex not in venue_list:
                 venue_list.append(ex)
-        initial_now_ms = int(now_ms) if now_ms is not None else int(self._clock_ms())
+        clock_before_ms = int(self._clock_ms())
+        initial_now_ms = int(now_ms) if now_ms is not None else clock_before_ms
         now_sec = initial_now_ms // 1000
         fixed_ref = (
             str(reference_exchange).strip().lower()
@@ -2120,6 +2468,9 @@ class APCMarketDataProvider:
             )
             for ex in venue_list
         }
+        # Collect ALL completed responses FIRST before freezing the common
+        # post-I/O evaluation clock (prevents fast venue A from ignoring wait
+        # for slow venue B and guarantees permutation invariance).
         raw_ref: Optional[_QuoteHttpRaw] = None
         chosen_ref_symbol = ref_symbol_given
         if ref_future is not None:
@@ -2128,7 +2479,24 @@ class APCMarketDataProvider:
                 raw_ref, chosen_ref_symbol = ref_out
             else:
                 raw_ref = ref_out
-        final_now_ms = int(now_ms) if now_ms is not None else int(self._clock_ms())
+        gathered_venues: dict[
+            str, tuple[Optional[ContractMeta], Optional[_QuoteHttpRaw], Optional[str]]
+        ] = {}
+        received_ts_list: list[Optional[int]] = []
+        if raw_ref is not None:
+            received_ts_list.append(raw_ref.response_received_ts_ms)
+        for ex in venue_list:
+            meta, raw_exec, meta_error = venue_futures[ex].result()
+            gathered_venues[ex] = (meta, raw_exec, meta_error)
+            if raw_exec is not None:
+                received_ts_list.append(raw_exec.response_received_ts_ms)
+        clock_after_ms = int(self._clock_ms())
+        final_now_ms = self._resolve_post_io_now_ms(
+            now_ms,
+            clock_before_ms=clock_before_ms,
+            clock_after_ms=clock_after_ms,
+            received_timestamps_ms=received_ts_list,
+        )
         ref_snapshot = self._snapshot_from_raw(
             raw_ref,
             venue=fixed_ref or "",
@@ -2138,7 +2506,7 @@ class APCMarketDataProvider:
         )
         results: dict[str, SynchronizedQuoteResult] = {}
         for ex in venue_list:
-            meta, raw_exec, meta_error = venue_futures[ex].result()
+            meta, raw_exec, meta_error = gathered_venues[ex]
             if meta_error is not None:
                 prefix_scale = Decimal("1")
                 if fixed_ref is not None and chosen_ref_symbol:
@@ -2387,6 +2755,35 @@ class APCMarketDataProvider:
         exchange: str,
         compact: str,
     ) -> Optional[dict[str, Any]]:
+        if exchange == "binance":
+            payload = self._get_json(
+                client, BINANCE_BOOK_TICKER_URL, {"symbol": meta.raw_symbol}
+            )
+            _check_error_code(payload)
+            if isinstance(payload, dict) and _extract_bid_ask_from_row(payload) is not None:
+                return payload, _pick(payload, _TIMESTAMP_KEYS)
+            rows = _rows_from_payload(payload, keys=_QUOTE_KEYS)
+            row = _select_symbol_row(rows, meta.symbol)
+            if row is None:
+                return {}, None
+            return row, _pick(row, _TIMESTAMP_KEYS)
+
+        if exchange == "bybit":
+            payload = self._get_json(
+                client,
+                BYBIT_TICKERS_URL,
+                {"category": "linear", "symbol": meta.raw_symbol},
+            )
+            _check_error_code(payload)
+            rows = _rows_from_payload(payload, keys=_QUOTE_KEYS)
+            row = _select_symbol_row(rows, meta.symbol)
+            if row is None:
+                return {}, None
+            ts = _pick(row, _TIMESTAMP_KEYS)
+            if ts is None and isinstance(payload, dict):
+                ts = _pick(payload, _PAYLOAD_SERVER_TS_KEYS)
+            return row, ts
+
         if exchange == "weex":
             payload = self._get_json(
                 client, WEEX_24H_TICKER_URL, {"symbol": compact}
@@ -2827,9 +3224,14 @@ class APCMarketDataProvider:
             if raw_age_ms < -int(max_future_drift_ms):
                 return None
             quote_age_ms = 0 if raw_age_ms < 0 else raw_age_ms
+            exchange_quote_age_ms: Optional[int] = (
+                quote_age_ms if ts_reliability != TS_UNKNOWN else None
+            )
         else:
             clock_offset_ms = None
             quote_age_ms = max(0, int(now_ms) - raw.request_sent_ts_ms)
+            exchange_quote_age_ms = None
+        local_receipt_age_ms = max(0, int(now_ms) - raw.response_received_ts_ms)
         bid_ticks: Optional[int] = None
         ask_ticks: Optional[int] = None
         spread_ticks: Optional[int] = None
@@ -2859,6 +3261,11 @@ class APCMarketDataProvider:
             clock_offset_ms=clock_offset_ms,
             timestamp_source=ts_source,
             timestamp_reliability=ts_reliability,
+            local_receipt_age_ms=local_receipt_age_ms,
+            exchange_quote_age_ms=exchange_quote_age_ms,
+            clock_uncertainty_ms=(
+                rtt_ms if exchange_quote_age_ms is None else max(0, rtt_ms // 2)
+            ),
         )
 
     @staticmethod
@@ -2886,14 +3293,15 @@ class APCMarketDataProvider:
         basis_threshold_pct: Decimal = Decimal("0.08"),
         require_reliable_timestamps: bool = False,
     ) -> SynchronizedQuoteResult:
-        ex = self._exchange(execution_exchange)
+        ex = self._execution_or_reference_exchange(execution_exchange)
         compact = _normalize_symbol(symbol)
         fixed_ref = (
             str(reference_exchange).strip().lower()
             if reference_exchange is not None and str(reference_exchange).strip()
             else None
         )
-        initial_now_ms = int(now_ms) if now_ms is not None else int(self._clock_ms())
+        clock_before_ms = int(self._clock_ms())
+        initial_now_ms = int(now_ms) if now_ms is not None else clock_before_ms
         now_sec_cache = initial_now_ms // 1000
         raw_ref: Optional[_QuoteHttpRaw] = None
         raw_exec: Optional[_QuoteHttpRaw] = None
@@ -2924,7 +3332,21 @@ class APCMarketDataProvider:
                         price_scale if price_scale is not None else cached[2],
                     )
 
-        if known_target is not None:
+        if ex in REFERENCE_EXCHANGES and (fixed_ref is None or fixed_ref == ex):
+            chosen_ref = ex
+            chosen_ref_symbol = (
+                meta.raw_symbol
+                if meta is not None and meta.raw_symbol
+                else (
+                    str(reference_symbol).strip()
+                    if reference_symbol is not None and str(reference_symbol).strip()
+                    else compact
+                )
+            )
+            chosen_scale = Decimal("1")
+            raw_exec = self._timed_execution_quote(ex, compact, meta)
+            raw_ref = raw_exec
+        elif known_target is not None:
             ref_name, ref_sym, ref_scale = known_target
             chosen_ref = ref_name
             chosen_ref_symbol = ref_sym
@@ -3006,7 +3428,18 @@ class APCMarketDataProvider:
                     break
             raw_exec = fut_exec.result()
 
-        final_now_ms = int(now_ms) if now_ms is not None else int(self._clock_ms())
+        clock_after_ms = int(self._clock_ms())
+        received_single: list[Optional[int]] = []
+        if raw_ref is not None:
+            received_single.append(raw_ref.response_received_ts_ms)
+        if raw_exec is not None:
+            received_single.append(raw_exec.response_received_ts_ms)
+        final_now_ms = self._resolve_post_io_now_ms(
+            now_ms,
+            clock_before_ms=clock_before_ms,
+            clock_after_ms=clock_after_ms,
+            received_timestamps_ms=received_single,
+        )
         if chosen_ref is None and fixed_ref is not None:
             eval_reference_exchange: Optional[str] = fixed_ref
         else:
@@ -3061,12 +3494,19 @@ class APCMarketDataProvider:
         exchange: str,
         symbol: str,
         now_ts: Optional[int] = None,
+        *,
+        max_future_drift_ms: int = 2000,
+        monitor_priority: bool = False,
     ) -> Quote:
-        ex = self._exchange(exchange)
-        now_sec = self._now(now_ts)
+        ex = self._execution_or_reference_exchange(exchange)
+        clock_before_ms = int(self._clock_ms())
+        explicit_now_ms = int(now_ts) * 1000 if now_ts is not None else None
+        now_sec = int(now_ts) if now_ts is not None else (clock_before_ms // 1000)
         meta = self.get_contract_meta(ex, symbol, now_ts=now_sec)
-        with self._client() as client:
+        req_clock_before_ms = int(self._clock_ms())
+        with self._client(priority="monitor" if monitor_priority else "default") as client:
             row, raw_ts = self._fetch_quote_row(client, ex, meta)
+        clock_after_ms = int(self._clock_ms())
         pair = _extract_bid_ask_from_row(row)
         if pair is None:
             raise MarketDataError(
@@ -3087,12 +3527,60 @@ class APCMarketDataProvider:
                 "MISSING_BID_ASK",
                 f"{meta.symbol} on {ex} has invalid bid/ask ticks.",
             )
-        ts = _timestamp_to_sec(raw_ts)
-        if ts is None or ts > now_sec:
-            quote_ts = now_sec
+        received_ms = self._resolve_post_io_now_ms(
+            explicit_now_ms,
+            clock_before_ms=clock_before_ms,
+            clock_after_ms=clock_after_ms,
+        )
+        if explicit_now_ms is not None and not self._has_custom_clock:
+            req_rtt_ms = max(0, clock_after_ms - req_clock_before_ms)
+            sent_ms = max(0, received_ms - req_rtt_ms)
         else:
-            quote_ts = ts
-        return Quote(ts=quote_ts, bid=bid_ticks, ask=ask_ticks)
+            sent_ms = req_clock_before_ms
+
+        event_ts_ms, ts_source, ts_reliability = _extract_quote_timestamp_meta(row)
+        if event_ts_ms is None and raw_ts is not None:
+            parsed_raw_ms = _timestamp_to_ms(raw_ts)
+            if parsed_raw_ms is not None:
+                event_ts_ms = parsed_raw_ms
+                ts_source = TS_SOURCE_EXCHANGE_EVENT
+                ts_reliability = TS_RELIABLE
+
+        if event_ts_ms is not None:
+            raw_age_ms = received_ms - event_ts_ms
+            if raw_age_ms < -int(max_future_drift_ms):
+                raise MarketDataError(
+                    "INVALID_QUOTE_TIMESTAMP",
+                    f"{meta.symbol} on {ex} has future quote timestamp ({-raw_age_ms}ms ahead).",
+                )
+            quote_age_ms = 0 if raw_age_ms < 0 else raw_age_ms
+            quote_ts = min(event_ts_ms // 1000, received_ms // 1000)
+        else:
+            ts_source = TS_SOURCE_LOCAL_RECEIVE
+            ts_reliability = TS_UNKNOWN
+            quote_age_ms = max(0, received_ms - sent_ms)
+            quote_ts = sent_ms // 1000
+
+        mid_dec = (bid_dec + ask_dec) / Decimal("2")
+        spread_raw = (
+            ((ask_dec - bid_dec) / mid_dec) * Decimal("100")
+            if mid_dec > 0
+            else Decimal("0")
+        )
+        return Quote(
+            ts=quote_ts,
+            bid=bid_ticks,
+            ask=ask_ticks,
+            bid_raw=bid_dec,
+            ask_raw=ask_dec,
+            spread_pct_raw=spread_raw,
+            exchange_ts_ms=event_ts_ms,
+            quote_age_ms=quote_age_ms,
+            timestamp_source=ts_source,
+            timestamp_reliability=ts_reliability,
+            request_sent_ts_ms=sent_ms,
+            response_received_ts_ms=received_ms,
+        )
 
     def _fetch_quote_row(
         self,
@@ -3100,6 +3588,35 @@ class APCMarketDataProvider:
         exchange: str,
         meta: ContractMeta,
     ) -> tuple[dict[str, Any], Any]:
+        if exchange == "binance":
+            payload = self._get_json(
+                client, BINANCE_BOOK_TICKER_URL, {"symbol": meta.raw_symbol}
+            )
+            _check_error_code(payload)
+            if isinstance(payload, dict) and _extract_bid_ask_from_row(payload) is not None:
+                return payload, _pick(payload, _TIMESTAMP_KEYS)
+            rows = _rows_from_payload(payload, keys=_QUOTE_KEYS)
+            row = _select_symbol_row(rows, meta.symbol)
+            if row is None:
+                return {}, None
+            return row, _pick(row, _TIMESTAMP_KEYS)
+
+        if exchange == "bybit":
+            payload = self._get_json(
+                client,
+                BYBIT_TICKERS_URL,
+                {"category": "linear", "symbol": meta.raw_symbol},
+            )
+            _check_error_code(payload)
+            rows = _rows_from_payload(payload, keys=_QUOTE_KEYS)
+            row = _select_symbol_row(rows, meta.symbol)
+            if row is None:
+                return {}, None
+            ts = _pick(row, _TIMESTAMP_KEYS)
+            if ts is None and isinstance(payload, dict):
+                ts = _pick(payload, _PAYLOAD_SERVER_TS_KEYS)
+            return row, ts
+
         if exchange == "weex":
             payload = self._get_json(
                 client, WEEX_BOOK_TICKER_URL, {"symbol": meta.raw_symbol}
@@ -3157,6 +3674,8 @@ __all__ = [
     "MarketDataError",
     "RawCandle",
     "REFERENCE_EXCHANGES",
+    "EXECUTION_CAPABLE_EXCHANGES",
     "SUPPORTED_EXCHANGES",
     "quantize_raw_candles",
+    "reevaluate_synchronized_quote_at",
 ]

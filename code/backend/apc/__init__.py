@@ -53,6 +53,7 @@ from .diagnostics import (
     NEARMISS_PARTIAL,
     NEARMISS_TRUE,
     aggregate_candidate_funnel,
+    aggregate_monitoring_journal,
     apply_stage_prefix,
     build_diagnostic_report,
     classify_nearmiss_tier,
@@ -81,6 +82,7 @@ from .effective_config import (
     HISTORICAL_CONFIG_UNKNOWN,
     collect_effective_configuration,
     format_effective_configuration_report,
+    resolve_build_commit,
 )
 from . import storage
 from .storage import (
@@ -90,6 +92,7 @@ from .storage import (
     get_apc_desync_stats,
     get_apc_diagnostics,
     get_apc_funnel,
+    get_apc_funnel_cohort,
     get_apc_nearmiss,
     get_apc_profiles_summary,
     get_apc_summary,
@@ -151,6 +154,7 @@ from .market_data import (
     VenueQuoteSnapshot,
     classify_scale_and_mapping,
     evaluate_synchronized_quotes,
+    reevaluate_synchronized_quote_at,
 )
 from .lifecycle import (
     APCCandidateRecord,
@@ -196,9 +200,10 @@ from .notifier import (
     get_apc_poll_interval_sec,
     is_apc_admin,
 )
-from . import tg_views
+from . import barrier_tracker, causal_store, opportunity_tracker, sampling, tg_views
 from .tg_views import (
     APC_OBSERVABILITY_COMMANDS,
+    format_barriers_message,
     format_candidates_message,
     format_config_message,
     format_desync_message,
@@ -312,6 +317,7 @@ __all__ = [
     "get_apc_summary",
     "get_apc_diagnostics",
     "get_apc_funnel",
+    "get_apc_funnel_cohort",
     "get_apc_desync_stats",
     "get_apc_nearmiss",
     "get_apc_symbol_explain",
@@ -328,6 +334,7 @@ __all__ = [
     "NEARMISS_DATA_INCOMPLETE",
     "hypothesis_stage_depth",
     "aggregate_candidate_funnel",
+    "aggregate_monitoring_journal",
     "validate_funnel_monotonic",
     "classify_nearmiss_tier",
     "merge_stage_flags",
@@ -349,10 +356,12 @@ __all__ = [
     "HISTORICAL_CONFIG_UNKNOWN",
     "collect_effective_configuration",
     "format_effective_configuration_report",
+    "resolve_build_commit",
     "is_apc_paused",
     "set_apc_paused",
     "RawCandle",
     "quantize_raw_candles",
+    "reevaluate_synchronized_quote_at",
     "APCCandidateRecord",
     "CANDIDATE_POLICY_VERSION",
     "EXECUTION_POLICY_VERSION",
@@ -391,7 +400,12 @@ __all__ = [
     "save_market_snapshot",
     "upsert_candidate",
     "tg_views",
+    "causal_store",
+    "sampling",
+    "barrier_tracker",
+    "opportunity_tracker",
     "APC_OBSERVABILITY_COMMANDS",
+    "format_barriers_message",
     "format_candidates_message",
     "format_config_message",
     "format_desync_message",

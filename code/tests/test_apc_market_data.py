@@ -276,14 +276,20 @@ def test_fetch_best_quote_weex_with_exchange_timestamp():
         return httpx.Response(404)
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        provider = APCMarketDataProvider(http_client=client)
+        provider = APCMarketDataProvider(
+            http_client=client, clock_ms_fn=lambda: NOW_SEC * 1000
+        )
         quote = provider.fetch_best_quote("weex", "BTCUSDT", now_ts=NOW_SEC)
-    assert quote == Quote(ts=1_700_000_170, bid=10000, ask=10002)
+    assert (quote.ts, quote.bid, quote.ask) == (1_700_000_170, 10000, 10002)
+    assert quote.exchange_ts_ms == 1_700_000_170_000
+    assert quote.timestamp_source == "EXCHANGE_EVENT_TIME"
+    assert quote.timestamp_reliability == "TIMESTAMP_RELIABLE"
+    assert quote.quote_age_ms == 10_000
     book_calls = [c for c in calls if c[0] == "/capi/v3/market/ticker/bookTicker"]
     assert book_calls[0][1]["symbol"] == "BTCUSDT"
 
 
-def test_fetch_best_quote_bingx_future_timestamp_falls_back_to_now():
+def test_fetch_best_quote_bingx_future_timestamp_rejected_not_faked():
     calls = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -309,8 +315,9 @@ def test_fetch_best_quote_bingx_future_timestamp_falls_back_to_now():
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         provider = APCMarketDataProvider(http_client=client)
-        quote = provider.fetch_best_quote("bingx", "BTCUSDT", now_ts=NOW_SEC)
-    assert quote == Quote(ts=NOW_SEC, bid=10000, ask=10002)
+        with pytest.raises(MarketDataError) as exc_info:
+            provider.fetch_best_quote("bingx", "BTCUSDT", now_ts=NOW_SEC)
+    assert exc_info.value.code == "INVALID_QUOTE_TIMESTAMP"
     ticker_calls = [c for c in calls if c[0] == "/openApi/swap/v2/quote/ticker"]
     assert ticker_calls[0][1]["symbol"] == "BTC-USDT"
 
@@ -344,7 +351,10 @@ def test_fetch_best_quote_bitunix_tickers_with_bid_ask():
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         provider = APCMarketDataProvider(http_client=client)
         quote = provider.fetch_best_quote("bitunix", "BTCUSDT", now_ts=NOW_SEC)
-    assert quote == Quote(ts=NOW_SEC, bid=10000, ask=10002)
+    assert (quote.ts, quote.bid, quote.ask) == (NOW_SEC, 10000, 10002)
+    assert quote.exchange_ts_ms is None
+    assert quote.timestamp_source == "LOCAL_RECEIVE_TIME"
+    assert quote.timestamp_reliability == "TIMESTAMP_UNKNOWN"
     assert "/api/v1/futures/market/depth" not in calls
 
 
@@ -383,7 +393,10 @@ def test_fetch_best_quote_bitunix_depth_fallback():
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         provider = APCMarketDataProvider(http_client=client)
         quote = provider.fetch_best_quote("bitunix", "BTCUSDT", now_ts=NOW_SEC)
-    assert quote == Quote(ts=NOW_SEC, bid=10000, ask=10002)
+    assert (quote.ts, quote.bid, quote.ask) == (NOW_SEC, 10000, 10002)
+    assert quote.exchange_ts_ms is None
+    assert quote.timestamp_source == "LOCAL_RECEIVE_TIME"
+    assert quote.timestamp_reliability == "TIMESTAMP_UNKNOWN"
     assert calls.count("/api/v1/futures/market/depth") == 1
 
 
@@ -640,6 +653,7 @@ def test_contract_meta_extracts_lot_step_and_min_qty(
     assert spec.tick_size == pytest.approx(0.01)
     assert spec.qty_step == pytest.approx(float(expected_step))
     assert spec.min_qty == pytest.approx(float(expected_min))
+    assert spec.contract_multiplier == pytest.approx(float(expected_mult))
 
 
 def test_contract_meta_lot_defaults_when_qty_fields_missing():

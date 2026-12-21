@@ -66,9 +66,9 @@ def _close_trade(
 
 
 def test_schema_migration_v9(apc_db):
-    assert db.SCHEMA_VERSION == 15
+    assert db.SCHEMA_VERSION == 17
     with db.connect() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 17
         tables = {
             row["name"]
             for row in conn.execute(
@@ -134,7 +134,7 @@ def test_schema_migration_v9(apc_db):
     # init_db is idempotent on an already migrated database.
     db.init_db()
     with db.connect() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 17
 
 
 def test_save_market_event_idempotent_and_impulse_check(apc_db):
@@ -496,7 +496,7 @@ def test_migration_v10_to_v11_adds_apc_columns_and_keeps_rows(tmp_path):
     db.init_db(path)
 
     with db.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 17
         eval_cols = {
             row["name"] for row in conn.execute("PRAGMA table_info(apc_evaluations)")
         }
@@ -634,7 +634,7 @@ def test_migration_v11_to_v12_adds_apc_v12_columns_and_keeps_rows(tmp_path):
     db.init_db(path)
 
     with db.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 17
         eval_cols = {
             row["name"] for row in conn.execute("PRAGMA table_info(apc_evaluations)")
         }
@@ -1166,7 +1166,7 @@ def test_backup_database_consistent_and_rejects_existing_path(tmp_path, apc_db):
     result = db.backup_database(backup_path=backup_path)
     assert result["backup_path"] == str(backup_path)
     assert result["integrity"] == "ok"
-    assert result["schema_version"] == db.SCHEMA_VERSION == 15
+    assert result["schema_version"] == db.SCHEMA_VERSION == 17
     assert result["row_counts"] == {
         "apc_market_events": 1,
         "apc_evaluations": 1,
@@ -1218,7 +1218,7 @@ def test_migration_v12_to_v13_preserves_old_rows_and_saves_all_sync_fields(
     db.init_db(path)
     db.init_db(path)
     with db.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 17
         eval_cols = {
             row["name"] for row in conn.execute("PRAGMA table_info(apc_evaluations)")
         }
@@ -1442,7 +1442,7 @@ def test_migration_v13_to_v14_preserves_history_and_backup_new_tables(tmp_path, 
     db.init_db(path)
     db.init_db(path)
     with db.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 17
         tables = {
             row["name"]
             for row in conn.execute(
@@ -1509,7 +1509,7 @@ def test_migration_v13_to_v14_preserves_history_and_backup_new_tables(tmp_path, 
         [{"candidate_id": "cand-backup", "venue": "bingx", "attempt_no": 1}]
     )
     result = db.backup_database(backup_path=tmp_path / "v14_backup.db")
-    assert result["schema_version"] == db.SCHEMA_VERSION == 15
+    assert result["schema_version"] == db.SCHEMA_VERSION == 17
     assert result["row_counts"]["apc_evaluations"] == 2
     assert result["row_counts"]["apc_virtual_trades"] == 2
     assert result["row_counts"]["apc_candidates"] == 1
@@ -2347,7 +2347,7 @@ def test_migration_v14_to_v15_and_backup_preserve_history(tmp_path, monkeypatch)
 
     db.init_db(path)
     with db.connect(path) as check:
-        assert check.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert check.execute("PRAGMA user_version").fetchone()[0] == 17
         eval_cols = {
             row["name"] for row in check.execute("PRAGMA table_info(apc_evaluations)")
         }
@@ -2386,7 +2386,7 @@ def test_migration_v14_to_v15_and_backup_preserve_history(tmp_path, monkeypatch)
         source_path=path, backup_path=tmp_path / "v15_backup.db"
     )
     assert backup["integrity"] == "ok"
-    assert backup["schema_version"] == 15
+    assert backup["schema_version"] == 17
     assert backup["row_counts"]["apc_evaluations"] == 1
     assert backup["row_counts"]["apc_candidates"] == 1
     assert backup["row_counts"]["apc_execution_attempts"] == 1

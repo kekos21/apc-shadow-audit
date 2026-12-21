@@ -327,6 +327,33 @@ def _build_runner_config_from_mapping(env_map: Mapping[str, str]) -> Any:
                     os.environ[key] = prev
 
 
+_BUILD_COMMIT_ENV_KEYS = ("APC_BUILD_COMMIT", "BUILD_COMMIT", "GIT_COMMIT")
+
+
+def resolve_build_commit(
+    explicit: Optional[str] = None,
+    *,
+    environ: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Resolve trusted build commit metadata without shelling out to git.
+
+    Returns ``"UNKNOWN"`` when no trusted build identifier is supplied so
+    unidentified runs are never treated as verified release series.
+    """
+    if explicit is not None:
+        cleaned = str(explicit).strip()
+        if cleaned:
+            return cleaned
+    source = environ if environ is not None else os.environ
+    for key in _BUILD_COMMIT_ENV_KEYS:
+        raw = source.get(key)
+        if raw is not None:
+            cleaned = str(raw).strip()
+            if cleaned:
+                return cleaned
+    return "UNKNOWN"
+
+
 def collect_effective_configuration(
     runner_config: Optional[Any] = None,
     *,
@@ -486,7 +513,7 @@ def collect_effective_configuration(
         "risk_model_version": RISK_MODEL_VERSION,
         "schema_version": int(db.SCHEMA_VERSION),
         "config_hash": cfg_hash,
-        "build_commit": build_commit or "UNKNOWN",
+        "build_commit": resolve_build_commit(build_commit, environ=environ),
         "historical_v121_status": (
             "VERIFIED" if deployed_baseline is not None else HISTORICAL_CONFIG_UNKNOWN
         ),

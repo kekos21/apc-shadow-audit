@@ -77,6 +77,7 @@ _PCT4_CHECK_KEYS = frozenset(
         "stop_range",
         "stop_min",
         "stop_max",
+        "funding",
     }
 )
 
@@ -307,6 +308,7 @@ def format_funnel_message(
     *,
     window_label: str = "24ч",
     strategy_version: Optional[str] = APC_VERSION,
+    cohort: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Format `/apc_funnel` with separate SEQUENTIAL_FUNNEL and INDEPENDENT_CHECK_STATS."""
     data = funnel if isinstance(funnel, Mapping) else {}
@@ -386,6 +388,25 @@ def format_funnel_message(
             f"• Пропуски окна C: {int(data.get('missed_confirmation_windows') or 0)} · API err: {int(data.get('api_errors') or 0)} · Mapping err: {int(data.get('mapping_errors') or 0)}",
         ]
     )
+    raw_violations = int(data.get("raw_stage_flag_violations") or 0)
+    if raw_violations > 0:
+        lines.append(f"⚠️ Raw stage_flags violations: {raw_violations}")
+    if isinstance(cohort, Mapping) and cohort:
+        c_n = int(cohort.get("cohort_candidates") or 0)
+        c_open = int(cohort.get("opened_trades_from_cohort") or 0)
+        c_unfin = int(cohort.get("unfinished_candidates") or 0)
+        c_carry = int(cohort.get("carryover_candidates_active_in_window") or 0)
+        c_carry_trades = int(cohort.get("window_opened_trades_from_carryover") or 0)
+        conv = cohort.get("cohort_conversion_rate")
+        conv_txt = f"{float(conv) * 100.0:.2f}%" if _finite(conv) else "—"
+        lines.extend(
+            [
+                SEP,
+                "Когорта окна (created_ts ∈ период):",
+                f"• Когорта: {c_n} (активных: {c_unfin}) · открыто из когорты: {c_open} (conv={conv_txt})",
+                f"• Переходящие из прошлых окон: {c_carry} (сделок в окне из прошлых: {c_carry_trades})",
+            ]
+        )
     return _clip_message("\n".join(lines))
 
 
@@ -458,6 +479,13 @@ def format_health_message(
         SEP,
         f"SQLite: {'✅ OK' if sqlite_ok else '⛔ ERROR'} (db_errors: {db_errors})",
     ]
+    if "build_commit" in rt or "run_id" in rt:
+        bc = str(rt.get("build_commit") or "UNKNOWN")
+        bc_ok = bool(rt.get("build_verified")) and bc.upper() != "UNKNOWN"
+        bc_icon = "✅" if bc_ok else "⚠️"
+        run_id = str(rt.get("run_id") or "—")
+        started_utc = str(rt.get("run_started_ts_utc") or "—")
+        lines.append(f"Сборка: {bc} {bc_icon} · run={run_id} · старт {started_utc}")
     if worker_enabled is not None or "paused" in rt:
         worker_txt = "—" if worker_enabled is None else ("ВКЛ" if worker_enabled else "ВЫКЛ")
         paused_txt = "—" if "paused" not in rt else ("ПАУЗА" if rt.get("paused") else "АКТИВЕН")
@@ -479,6 +507,33 @@ def format_health_message(
             f"• Loop latency: last {_fmt_ms(rt.get('loop_latency_ms'))} · p95 {_fmt_ms(rt.get('loop_latency_p95_ms'))}",
             f"• Eval latency p95 (24ч): {_fmt_ms(h.get('eval_latency_p95_ms'))}",
             f"• Quote age p95 (24ч): ref {_fmt_ms(h.get('ref_quote_age_p95_ms'))} · exec {_fmt_ms(h.get('exec_quote_age_p95_ms'))} · skew {_fmt_ms(h.get('quote_skew_p95_ms'))}",
+        ]
+    )
+    mon_sla = rt.get("monitoring_sla")
+    if isinstance(mon_sla, Mapping) and mon_sla:
+        sla_status = str(mon_sla.get("status") or "MARKET_VALIDATION_NOT_OBSERVED")
+        obs_pos = int(mon_sla.get("observed_positions") or 0)
+        iv = mon_sla.get("interval_ms") if isinstance(mon_sla.get("interval_ms"), Mapping) else {}
+        cov_val = mon_sla.get("coverage")
+        cov_txt = f"{float(cov_val) * 100.0:.1f}%" if _finite(cov_val) else "—"
+        lines.append(SEP)
+        lines.append("Сопровождение (SLA Gate 3A):")
+        if sla_status == "MARKET_VALIDATION_NOT_OBSERVED" or obs_pos == 0:
+            lines.append(f"• Статус: MARKET_VALIDATION_NOT_OBSERVED (позиций: {obs_pos})")
+        else:
+            icon = "✅" if sla_status == "PASS" else "⛔"
+            lines.append(
+                f"• Статус: {icon} {sla_status} · позиций: {obs_pos} · N={int(iv.get('n') or 0)} · cov={cov_txt}"
+            )
+            lines.append(
+                f"• Интервал p50/p95/p99/max: {_fmt_ms(iv.get('p50'))}"
+                f" / {_fmt_ms(iv.get('p95'))} / {_fmt_ms(iv.get('p99'))}"
+                f" / {_fmt_ms(iv.get('max'))} · >10s: {int(iv.get('over_10s_count') or 0)}"
+            )
+            if mon_sla.get("bottleneck"):
+                lines.append(f"• Узкое место: {mon_sla.get('bottleneck')}")
+    lines.extend(
+        [
             SEP,
             "Кандидаты и свежесть:",
             f"• Активных: {int(h.get('active_candidates') or 0)} · истекло (24ч): {int(h.get('expired_candidates') or 0)} · пропуски C (24ч): {int(h.get('missed_confirmations') or 0)}",
@@ -929,6 +984,104 @@ def format_config_message(
 # ---------------------------------------------------------------------------
 
 
+def parse_barriers_args(
+    args: Sequence[str],
+    *,
+    now_ts: Optional[int] = None,
+) -> tuple[Optional[int], str, Optional[str], bool]:
+    """Parse `/apc_barriers [24h|7d|all] [E0|E1|E2|quality]` arguments."""
+    now = int(now_ts) if now_ts is not None else int(time.time())
+    since_sec: Optional[int] = now - 7 * 86400
+    window_label = "7d"
+    anchor_filter: Optional[str] = None
+    quality_mode = False
+    for raw in args:
+        token = str(raw or "").strip()
+        if not token:
+            continue
+        low = token.lower()
+        upper = token.upper()
+        if low in ("24h", "24ч", "1d", "day"):
+            since_sec = now - 86400
+            window_label = "24h"
+        elif low in ("7d", "7д", "week"):
+            since_sec = now - 7 * 86400
+            window_label = "7d"
+        elif low in ("all", "все", "всё"):
+            since_sec = None
+            window_label = "all"
+        elif upper in ("E0", "E1", "E2", "E3", "E4"):
+            anchor_filter = upper
+        elif upper in ("QUALITY", "Q"):
+            quality_mode = True
+    since_ms = int(since_sec) * 1000 if since_sec is not None else None
+    return since_ms, window_label, anchor_filter, quality_mode
+
+
+def format_barriers_message(
+    report: Mapping[str, Any],
+    *,
+    window_label: str = "7d",
+    quality_mode: bool = False,
+) -> str:
+    """Format `/apc_barriers` with exact denominators, capacity loss, and DATA QUALITY."""
+    r = report or {}
+    anchor_label = str(r.get("anchor_filter") or "ALL")
+    g35 = r.get("gate35a") or {}
+    lines = [
+        f"📐 APC BARRIERS | {window_label} ({anchor_label})",
+        "Mode: RESEARCH ONLY",
+        SEP,
+        f"ROOT OPPORTUNITIES: {int(r.get('root_opportunities') or 0)}",
+        f"• Sample selected: {int(r.get('sample_selected') or 0)}",
+        f"• Capacity admitted: {int(r.get('capacity_admitted') or 0)} (rejected: {int(r.get('capacity_rejected') or 0)})",
+        f"• Completed: {int(r.get('trajectories_completed') or 0)} / {int(r.get('trajectories_total') or 0)}",
+        f"• Capacity loss: {float(r.get('capacity_loss_pct') or 0.0):.2f}% [{r.get('capacity_status') or 'UNKNOWN'}]",
+        f"• Incomplete: {float(r.get('incomplete_pct') or 0.0):.2f}%",
+    ]
+    if not quality_mode:
+        lines.extend(
+            [
+                SEP,
+                f"Якорь {anchor_label} (Ref valid: {int(r.get('reference_valid') or 0)} · Exec valid: {int(r.get('executable_valid') or 0)} · Risk valid: {int(r.get('risk_valid') or 0)})",
+                "Observed before INITIAL SL (hits/denom · bounds):",
+            ]
+        )
+        barriers = r.get("barriers") or {}
+        for label in ("+0.25R", "+0.50R", "+0.75R", "+1.00R", "+1.50R", "+2.00R", "+3.00R"):
+            item = barriers.get(label) or {}
+            denom = int(item.get("denom") or 0)
+            hits = int(item.get("target_first") or 0)
+            if denom > 0:
+                pct = float(item.get("hit_pct") or 0.0)
+                lo = float(item.get("bounds_lower") or 0.0)
+                hi = float(item.get("bounds_upper") or 0.0)
+                lines.append(f"• {label}: {pct:.1f}% ({hits}/{denom}) · [{lo:.1f}%..{hi:.1f}%]")
+            else:
+                lines.append(f"• {label}: — (0/0)")
+        mfe = r.get("median_mfe_r")
+        mae = r.get("median_mae_r")
+        lines.append(
+            f"• Median MFE/MAE: {f'{mfe:.2f}R' if mfe is not None else '—'} / {f'{mae:.2f}R' if mae is not None else '—'}"
+        )
+        lines.append(
+            f"• Ambiguous: {float(r.get('ambiguous_pct') or 0.0):.2f}% · Max gap: {int(r.get('max_data_gap_ms') or 0)}ms"
+        )
+
+    lines.extend(
+        [
+            SEP,
+            "DATA QUALITY:",
+            f"• Unique roots: {int(r.get('root_opportunities') or 0)} · symbols: {int(r.get('unique_symbols') or 0)} · days: {int(r.get('unique_trading_days') or 0)}",
+            f"• Ref valid: {int(r.get('reference_valid') or 0)} · Exec coverage: {float(r.get('executable_coverage_pct') or 0.0):.1f}% · TS reliable: {int(r.get('timestamp_reliable_count') or 0)}",
+            f"• Data gaps: {int(r.get('total_data_gaps') or 0)} · max: {int(r.get('max_data_gap_ms') or 0)}ms",
+            f"• Representative: {r.get('capacity_status') or 'NOT_ESTABLISHED'}",
+            f"• Gate 3.5A: {g35.get('verdict') or 'INCONCLUSIVE'}",
+        ]
+    )
+    return _clip_message("\n".join(lines))
+
+
 def handle_apc_observability_command(
     cmd: str,
     args: Sequence[str],
@@ -947,10 +1100,25 @@ def handle_apc_observability_command(
             args, now_ts=now, default_version=apc_storage.APC_STRATEGY_VERSION
         )
         funnel = apc_storage.get_apc_funnel(
-            since_ts=since_ts, strategy_version=version
+            since_ts=since_ts,
+            until_ts=(now if since_ts is not None else None),
+            strategy_version=version,
         )
+        cohort: Optional[Mapping[str, Any]] = None
+        if since_ts is not None:
+            try:
+                cohort = apc_storage.get_apc_funnel_cohort(
+                    start_ts=since_ts,
+                    end_ts=now,
+                    strategy_version=version,
+                )
+            except Exception:
+                cohort = None
         return format_funnel_message(
-            funnel, window_label=window_label, strategy_version=version
+            funnel,
+            window_label=window_label,
+            strategy_version=version,
+            cohort=cohort,
         )
 
     if command == "/apc_desync":
@@ -1020,6 +1188,139 @@ def handle_apc_observability_command(
         report = collect_effective_configuration(runner_config=runner_config)
         return format_config_message(report, mode=mode)
 
+    if command == "/apc_barriers":
+        from backend.apc.opportunity_tracker import get_barriers_report
+
+        since_ms, window_label, anchor_filter, quality_mode = parse_barriers_args(
+            args, now_ts=now
+        )
+        report = get_barriers_report(
+            since_ts_ms=since_ms,
+            anchor_type=anchor_filter,
+        )
+        return format_barriers_message(
+            report,
+            window_label=window_label,
+            quality_mode=quality_mode,
+        )
+
+    if command == "/apc_strategies":
+        from backend.apc.research.comparison import get_multi_strategy_overview
+
+        since_ms, window_label, _, _ = parse_barriers_args(args, now_ts=now)
+        ov = get_multi_strategy_overview(since_ts_ms=since_ms)
+        lines = [
+            f"🧭 MULTI-STRATEGY RESEARCH ({window_label})",
+            "Mode: STRICT SHADOW · LIVE: DISABLED",
+            SEP,
+        ]
+        icons = {"APC": "🔵 APC — Continuation", "VEB": "🟢 VEB — Breakout", "LSR": "🟠 LSR — Reversal"}
+        for sid in ("APC", "VEB", "LSR"):
+            st = ov["strategies"][sid]
+            wr = f"{st['win_rate_pct']:.1f}%" if st["win_rate_pct"] is not None else "—"
+            lines.extend(
+                [
+                    icons[sid],
+                    f"• Signals: {st['signals']} · Opened: {st['opened']} · Closed: {st['closed']}",
+                    f"• WR: {wr} · Total R: {st['total_r']:+.2f}R · Net: {st['net_pnl_usd']:+.2f} USDT",
+                    f"• Sample: {st['sample_adequacy']}",
+                ]
+            )
+        lines.append("EDGE: NOT VALIDATED")
+        return _clip_message("\n".join(lines))
+
+    if command == "/apc_strategy":
+        from backend.apc.research.comparison import get_strategy_funnel_detail
+        from backend.apc.research.types import StrategyId
+
+        target_raw = str(args[0]).strip().upper() if args else "VEB"
+        try:
+            strat = StrategyId(target_raw)
+        except ValueError:
+            strat = StrategyId.VEB
+        since_ms, window_label, _, _ = parse_barriers_args(args[1:], now_ts=now)
+        d = get_strategy_funnel_detail(strat, since_ts_ms=since_ms)
+        lines = [
+            f"📊 {d['strategy_id']} | {window_label}",
+            SEP,
+            f"• Universe: {d['universe_symbols']} · Candle evals: {d['candle_evaluations']}",
+            f"• Structural: {d['structural_signals']} · Executable: {d['executable_signals']} · Opened: {d['opened_positions']}",
+            "TOP REJECTIONS:",
+        ]
+        if d["top_rejections"]:
+            for reason, cnt in d["top_rejections"][:5]:
+                lines.append(f"• {reason}: {cnt}")
+        else:
+            lines.append("• нет")
+        return _clip_message("\n".join(lines))
+
+    if command == "/apc_compare":
+        from backend.apc.research.comparison import get_multi_strategy_overview
+
+        since_ms, window_label, _, _ = parse_barriers_args(args, now_ts=now)
+        ov = get_multi_strategy_overview(since_ts_ms=since_ms)
+        lines = [f"⚖️ STRATEGY COMPARISON ({window_label})", SEP]
+        for sid in ("APC", "VEB", "LSR"):
+            st = ov["strategies"][sid]
+            exp = f"{st['expectancy_r']:+.2f}R" if st["expectancy_r"] is not None else "—"
+            wr = f"{st['win_rate_pct']:.1f}%" if st["win_rate_pct"] is not None else "—"
+            lines.append(
+                f"• {sid}: trades={st['closed']} · WR={wr} · E={exp} · Total={st['total_r']:+.2f}R · DD={st['max_drawdown_r']:.2f}R [{st['sample_adequacy']}]"
+            )
+        return _clip_message("\n".join(lines))
+
+    if command == "/apc_positions":
+        from backend.apc.research.comparison import get_all_open_shadow_positions
+
+        pos = get_all_open_shadow_positions()
+        lines = [
+            "📌 SHADOW POSITIONS",
+            SEP,
+            f"• APC: {len(pos['APC'])}/8 · VEB: {len(pos['VEB'])}/3 · LSR: {len(pos['LSR'])}/3",
+        ]
+        for sid, icon in (("VEB", "🟢"), ("LSR", "🟠")):
+            for item in pos[sid][:6]:
+                lines.append(
+                    f"{icon} {sid} {item['direction']} {item['symbol']} ({item['execution_exchange']}) · entry={item['entry_ticks']}"
+                )
+        if pos["total_open"] == 0:
+            lines.append("• Открытых виртуальных позиций нет")
+        return _clip_message("\n".join(lines))
+
+    if command == "/apc_regimes":
+        from backend.apc.research.comparison import get_regime_breakdown
+
+        since_ms, window_label, _, _ = parse_barriers_args(args, now_ts=now)
+        reg = get_regime_breakdown(since_ts_ms=since_ms)
+        lines = [f"🌐 MARKET REGIMES ({window_label})", SEP]
+        for rg in ("TREND_UP", "TREND_DOWN", "RANGE"):
+            lines.append(rg)
+            for sid in ("APC", "VEB", "LSR"):
+                c = reg[rg][sid]
+                lines.append(f"• {sid}: n={c['closed']} · {c['total_r']:+.2f}R [{c['status']}]")
+        return _clip_message("\n".join(lines))
+
+    if command == "/apc_missed":
+        from backend.apc.research.comparison import get_missed_opportunities_report
+        from backend.apc.research.types import StrategyId
+
+        since_ms, window_label, _, _ = parse_barriers_args(args, now_ts=now)
+        strat_filter: Optional[StrategyId] = None
+        for raw in args:
+            up = str(raw or "").strip().upper()
+            if up in ("APC", "VEB", "LSR"):
+                strat_filter = StrategyId(up)
+        rep = get_missed_opportunities_report(since_ts_ms=since_ms, strategy_id=strat_filter)
+        lines = [f"🔍 MISSED OPPORTUNITIES ({window_label})", SEP]
+        if not rep["strategies"]:
+            lines.append("• Пропущенных структурных сигналов нет")
+        else:
+            for sid, item in sorted(rep["strategies"].items()):
+                lines.append(f"• {sid}: rejected={item['rejected_signals']} · tracked={item['tracked']}")
+                for rr, cnt in item["top_rejections"][:3]:
+                    lines.append(f"  - {rr}: {cnt}")
+        return _clip_message("\n".join(lines))
+
     raise ValueError(f"Unsupported APC observability command: {cmd!r}")
 
 
@@ -1031,11 +1332,19 @@ APC_OBSERVABILITY_COMMANDS = (
     "/apc_nearmiss",
     "/apc_explain",
     "/apc_config",
+    "/apc_barriers",
+    "/apc_strategies",
+    "/apc_strategy",
+    "/apc_compare",
+    "/apc_positions",
+    "/apc_regimes",
+    "/apc_missed",
 )
 
 __all__ = [
     "APC_OBSERVABILITY_COMMANDS",
     "TELEGRAM_SAFE_LIMIT",
+    "format_barriers_message",
     "format_candidates_message",
     "format_config_message",
     "format_desync_message",
@@ -1044,6 +1353,7 @@ __all__ = [
     "format_health_message",
     "format_nearmiss_message",
     "handle_apc_observability_command",
+    "parse_barriers_args",
     "parse_config_mode",
     "parse_nearmiss_args",
     "parse_window_arg",

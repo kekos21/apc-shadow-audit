@@ -34,7 +34,7 @@ RADAR_EVENT_TYPES = (
     "OI_SPIKE",
 )
 DEFAULT_IMAGE_MODEL = "gpt-image-2.5-flare"
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 17
 
 
 def utc_now_iso() -> str:
@@ -649,6 +649,8 @@ def init_db(db_path: Path | None = None) -> Path:
         _migrate_apc_v13_price_sync_columns(conn)
         _migrate_apc_v14_candidate_lifecycle(conn)
         _migrate_apc_v15_diagnostics_and_funnel(conn)
+        _migrate_apc_v16_opportunity_tracker(conn)
+        _migrate_apc_v17_multi_strategy_research(conn)
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version < SCHEMA_VERSION:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -1024,6 +1026,428 @@ def _migrate_apc_v15_diagnostics_and_funnel(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_apc_eval_cand_id "
         "ON apc_evaluations(candidate_id)"
+    )
+
+
+def _migrate_apc_v16_opportunity_tracker(conn: sqlite3.Connection) -> None:
+    """Additive SQLite v16 migration for APC v1.2.5 Opportunity/Counterfactual Tracker.
+
+    Strictly additive (RULE 04): preserves all v15 tables and historical rows untouched.
+    Creates 8 research tables and adds nullable ``contract_spec_json`` on ``apc_virtual_trades``.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS apc_causal_events (
+            sequence_id INTEGER PRIMARY KEY,
+            event_id TEXT NOT NULL UNIQUE,
+            entity_type TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            venue TEXT,
+            market_ts_ms INTEGER NOT NULL,
+            received_ts_ms INTEGER NOT NULL,
+            available_ts_ms INTEGER NOT NULL,
+            clock_epoch INTEGER NOT NULL DEFAULT 0,
+            timestamp_source TEXT NOT NULL DEFAULT 'LOCAL_RECEIVE_TIME',
+            timestamp_reliability TEXT NOT NULL DEFAULT 'TIMESTAMP_UNKNOWN',
+            run_id TEXT NOT NULL,
+            config_hash TEXT,
+            build_commit TEXT,
+            payload_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_apc_causal_sym_type_avail
+            ON apc_causal_events(symbol, entity_type, available_ts_ms, sequence_id);
+        CREATE INDEX IF NOT EXISTS idx_apc_causal_avail_seq
+            ON apc_causal_events(available_ts_ms, sequence_id);
+
+        CREATE TABLE IF NOT EXISTS apc_root_opportunities (
+            root_opportunity_id TEXT PRIMARY KEY,
+            candidate_id TEXT,
+            primary_event_id TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+            reference_exchange TEXT,
+            registered_market_ts_ms INTEGER NOT NULL,
+            registered_available_ts_ms INTEGER NOT NULL,
+            registered_sequence_id INTEGER NOT NULL,
+            primary_trigger_source TEXT NOT NULL,
+            all_trigger_sources_json TEXT NOT NULL DEFAULT '[]',
+            context_sources_json TEXT NOT NULL DEFAULT '[]',
+            baseline_outcome TEXT,
+            baseline_reject_reason TEXT,
+            baseline_stage_reached TEXT,
+            config_hash TEXT NOT NULL,
+            build_commit TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            strategy_version TEXT NOT NULL,
+            metadata_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_apc_root_opp_avail
+            ON apc_root_opportunities(registered_available_ts_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_apc_root_opp_sym_avail
+            ON apc_root_opportunities(symbol, registered_available_ts_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS apc_opportunity_anchors (
+            anchor_id TEXT PRIMARY KEY,
+            root_opportunity_id TEXT NOT NULL,
+            impulse_hypothesis_id TEXT NOT NULL,
+            anchor_type TEXT NOT NULL CHECK (anchor_type IN ('E0', 'E1', 'E2', 'E3', 'E4')),
+            direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+            market_ts_ms INTEGER NOT NULL,
+            available_ts_ms INTEGER NOT NULL,
+            decision_ts_ms INTEGER NOT NULL,
+            decision_sequence_id INTEGER NOT NULL,
+            entry_eligible_ts_ms INTEGER NOT NULL,
+            entry_quote_market_ts_ms INTEGER,
+            entry_quote_available_ts_ms INTEGER,
+            simulated_fill_ts_ms INTEGER,
+            reference_exchange TEXT,
+            execution_exchange TEXT,
+            tick_size TEXT,
+            reference_price_ticks INTEGER,
+            executable_entry_ticks INTEGER,
+            initial_stop_ticks INTEGER,
+            initial_risk_ticks INTEGER,
+            initial_risk_usd REAL,
+            config_hash TEXT NOT NULL,
+            entry_model_version TEXT NOT NULL,
+            stop_model_version TEXT NOT NULL,
+            market_data_version TEXT NOT NULL,
+            build_commit TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            CHECK (available_ts_ms <= decision_ts_ms),
+            CHECK (entry_eligible_ts_ms >= decision_ts_ms),
+            CHECK (initial_risk_ticks IS NULL OR initial_risk_ticks > 0),
+            FOREIGN KEY (root_opportunity_id)
+                REFERENCES apc_root_opportunities(root_opportunity_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_apc_anchors_root_time
+            ON apc_opportunity_anchors(root_opportunity_id, decision_ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_apc_anchors_type_time
+            ON apc_opportunity_anchors(anchor_type, decision_ts_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS apc_sampling_decisions (
+            decision_id TEXT PRIMARY KEY,
+            root_opportunity_id TEXT NOT NULL,
+            sampling_unit_id TEXT NOT NULL,
+            cohort TEXT NOT NULL CHECK (cohort IN (
+                'ROOT_RANDOM',
+                'E0_IMPULSE',
+                'E1_PULLBACK',
+                'E2_STRUCTURAL',
+                'BASELINE_OPENED'
+            )),
+            sampling_version TEXT NOT NULL,
+            decision_ts_ms INTEGER NOT NULL,
+            probability_decimal TEXT NOT NULL,
+            random_uint64_hex TEXT NOT NULL,
+            selected INTEGER NOT NULL CHECK (selected IN (0, 1)),
+            capacity_admitted INTEGER CHECK (
+                capacity_admitted IS NULL OR capacity_admitted IN (0, 1)
+            ),
+            capacity_rejection_reason TEXT,
+            active_trajectory_count INTEGER,
+            active_stream_count INTEGER,
+            tracking_started_ts_ms INTEGER,
+            tracking_completed_ts_ms INTEGER,
+            outcome_observed INTEGER NOT NULL DEFAULT 0 CHECK (outcome_observed IN (0, 1)),
+            UNIQUE (sampling_unit_id, cohort, sampling_version),
+            FOREIGN KEY (root_opportunity_id)
+                REFERENCES apc_root_opportunities(root_opportunity_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_apc_sampling_cohort_time
+            ON apc_sampling_decisions(cohort, decision_ts_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS apc_trajectories (
+            trajectory_id TEXT PRIMARY KEY,
+            root_opportunity_id TEXT NOT NULL,
+            anchor_id TEXT NOT NULL,
+            candidate_id TEXT,
+            entry_anchor TEXT NOT NULL CHECK (
+                entry_anchor IN ('E0', 'E1', 'E2', 'E3', 'E4', 'BASELINE')
+            ),
+            trajectory_kind TEXT NOT NULL CHECK (trajectory_kind IN (
+                'REFERENCE_TRAJECTORY',
+                'EXECUTABLE_TRAJECTORY',
+                'SIMULATED_TRADE_OUTCOME'
+            )),
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+            reference_exchange TEXT,
+            execution_venue TEXT,
+            stream_key TEXT,
+            started_ts_ms INTEGER NOT NULL,
+            horizon_end_ts_ms INTEGER NOT NULL,
+            completed_ts_ms INTEGER,
+            status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'COMPLETED', 'TRUNCATED')),
+            tick_size TEXT,
+            reference_entry_price REAL,
+            executable_entry_price REAL,
+            structural_stop_price REAL,
+            stop_model_version TEXT,
+            initial_risk_usd REAL,
+            fee_bps_roundtrip REAL,
+            executable_net_r REAL,
+            executable_net_pnl_usd REAL,
+            result_r REAL,
+            trajectory_complete INTEGER NOT NULL DEFAULT 0 CHECK (
+                trajectory_complete IN (0, 1)
+            ),
+            trajectory_resolution_ms INTEGER,
+            data_gap_count INTEGER NOT NULL DEFAULT 0,
+            max_data_gap_ms INTEGER NOT NULL DEFAULT 0,
+            timestamp_reliability TEXT NOT NULL DEFAULT 'TIMESTAMP_UNKNOWN',
+            replay_quality TEXT NOT NULL DEFAULT 'REPLAY_INSUFFICIENT_DATA',
+            baseline_trade_closed_ts_ms INTEGER,
+            barriers_json TEXT NOT NULL DEFAULT '{}',
+            summary_json TEXT NOT NULL DEFAULT '{}',
+            config_hash TEXT NOT NULL,
+            build_commit TEXT NOT NULL,
+            FOREIGN KEY (root_opportunity_id)
+                REFERENCES apc_root_opportunities(root_opportunity_id),
+            FOREIGN KEY (anchor_id)
+                REFERENCES apc_opportunity_anchors(anchor_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_apc_traj_status_end
+            ON apc_trajectories(status, horizon_end_ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_apc_traj_anchor_kind
+            ON apc_trajectories(anchor_id, trajectory_kind);
+
+        CREATE TABLE IF NOT EXISTS apc_trajectory_points (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trajectory_id TEXT NOT NULL,
+            sequence_number INTEGER NOT NULL,
+            exchange_ts_ms INTEGER,
+            received_ts_ms INTEGER NOT NULL,
+            available_ts_ms INTEGER NOT NULL,
+            bid_ticks INTEGER,
+            ask_ticks INTEGER,
+            reference_mid REAL,
+            source TEXT NOT NULL,
+            data_quality TEXT NOT NULL,
+            UNIQUE (trajectory_id, sequence_number),
+            FOREIGN KEY (trajectory_id) REFERENCES apc_trajectories(trajectory_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS apc_trajectory_candles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trajectory_id TEXT NOT NULL,
+            open_ts INTEGER NOT NULL,
+            close_ts INTEGER NOT NULL,
+            open_price REAL NOT NULL,
+            high_price REAL NOT NULL,
+            low_price REAL NOT NULL,
+            close_price REAL NOT NULL,
+            volume REAL NOT NULL,
+            source TEXT NOT NULL,
+            available_ts_ms INTEGER NOT NULL,
+            UNIQUE (trajectory_id, open_ts),
+            FOREIGN KEY (trajectory_id) REFERENCES apc_trajectories(trajectory_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS apc_barrier_touches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trajectory_id TEXT NOT NULL,
+            metric_family TEXT NOT NULL CHECK (metric_family IN (
+                'GROSS_PRICE_R',
+                'MARKET_EXIT_NET_R',
+                'TP_FILL_NET_R',
+                'STOP_TRIGGER_DISTANCE_R'
+            )),
+            barrier_r REAL NOT NULL,
+            first_touch_ts_ms INTEGER,
+            first_touch_seq INTEGER,
+            touch_price REAL,
+            elapsed_ms INTEGER,
+            evidence TEXT NOT NULL CHECK (evidence IN (
+                'OBSERVED_QUOTE',
+                'CONFIRMED_TRADE',
+                'INFERRED_FROM_OHLC',
+                'AMBIGUOUS_ORDER',
+                'DATA_GAP',
+                'NOT_OBSERVED',
+                'CONFIRMED_NOT_HIT'
+            )),
+            barrier_order TEXT NOT NULL CHECK (barrier_order IN (
+                'TARGET_FIRST',
+                'STOP_FIRST',
+                'BOTH_SAME_OBSERVATION',
+                'AMBIGUOUS',
+                'NEITHER_OBSERVED',
+                'INSUFFICIENT_DATA'
+            )),
+            data_quality TEXT NOT NULL,
+            UNIQUE (trajectory_id, metric_family, barrier_r),
+            FOREIGN KEY (trajectory_id) REFERENCES apc_trajectories(trajectory_id)
+        );
+        """
+    )
+    trade_cols = {
+        str(col["name"])
+        for col in conn.execute("PRAGMA table_info(apc_virtual_trades)").fetchall()
+    }
+    if trade_cols and "contract_spec_json" not in trade_cols:
+        conn.execute(
+            "ALTER TABLE apc_virtual_trades ADD COLUMN contract_spec_json TEXT"
+        )
+
+
+def _migrate_apc_v17_multi_strategy_research(conn: sqlite3.Connection) -> None:
+    """Additive SQLite v17 migration for isolated Multi-Strategy Shadow Research (P0-2).
+
+    Strictly additive (RULE 04, RULE 24): never modifies ``apc_virtual_trades`` or
+    any APC BASELINE v15/v16 table. Creates 5 isolated research tables with
+    per-book active position uniqueness ``UNIQUE(book_id, symbol) WHERE status='OPEN'``.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS apc_research_books (
+            book_id TEXT PRIMARY KEY,
+            strategy_id TEXT NOT NULL CHECK (strategy_id IN ('APC', 'VEB', 'LSR')),
+            strategy_version TEXT NOT NULL,
+            profile_id TEXT NOT NULL,
+            experiment_id TEXT NOT NULL,
+            config_hash TEXT NOT NULL,
+            initial_equity_usd REAL NOT NULL,
+            equity_usd REAL NOT NULL,
+            realized_pnl_usd REAL NOT NULL DEFAULT 0.0,
+            peak_equity_usd REAL NOT NULL,
+            max_drawdown_pct REAL NOT NULL DEFAULT 0.0,
+            daily_day INTEGER,
+            daily_loss_usd REAL NOT NULL DEFAULT 0.0,
+            cooldowns_json TEXT NOT NULL DEFAULT '{}',
+            created_ts_ms INTEGER NOT NULL,
+            updated_ts_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS apc_research_positions (
+            position_id TEXT PRIMARY KEY,
+            book_id TEXT NOT NULL,
+            strategy_id TEXT NOT NULL CHECK (strategy_id IN ('APC', 'VEB', 'LSR')),
+            strategy_version TEXT NOT NULL,
+            profile_id TEXT NOT NULL,
+            experiment_id TEXT NOT NULL,
+            signal_id TEXT NOT NULL UNIQUE,
+            root_opportunity_id TEXT,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+            reference_exchange TEXT,
+            execution_exchange TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED')),
+            entry_ts_ms INTEGER NOT NULL,
+            exit_ts_ms INTEGER,
+            max_holding_sec INTEGER NOT NULL,
+            tick_size TEXT NOT NULL,
+            entry_ticks INTEGER NOT NULL,
+            stop_ticks INTEGER NOT NULL,
+            current_sl_ticks INTEGER NOT NULL,
+            tp1_ticks INTEGER NOT NULL,
+            tp2_ticks INTEGER NOT NULL,
+            tp1_fraction REAL NOT NULL,
+            tp1_hit INTEGER NOT NULL DEFAULT 0 CHECK (tp1_hit IN (0, 1)),
+            be_stop_ticks INTEGER,
+            qty_contracts REAL NOT NULL,
+            base_qty REAL NOT NULL,
+            remaining_base_qty REAL NOT NULL,
+            contract_multiplier REAL NOT NULL DEFAULT 1.0,
+            contract_spec_json TEXT NOT NULL,
+            risk_budget_usd REAL NOT NULL,
+            actual_risk_usd REAL NOT NULL,
+            risk_ticks INTEGER NOT NULL,
+            fee_bps_taker REAL NOT NULL DEFAULT 5.0,
+            fee_bps_maker REAL NOT NULL DEFAULT 2.0,
+            stop_slip_bps REAL NOT NULL DEFAULT 8.0,
+            gross_pnl_usd REAL NOT NULL DEFAULT 0.0,
+            fees_usd REAL NOT NULL DEFAULT 0.0,
+            funding_usd REAL NOT NULL DEFAULT 0.0,
+            net_pnl_usd REAL NOT NULL DEFAULT 0.0,
+            result_r REAL,
+            mfe_r REAL NOT NULL DEFAULT 0.0,
+            mae_r REAL NOT NULL DEFAULT 0.0,
+            duration_sec INTEGER,
+            exit_reason TEXT,
+            data_quality TEXT NOT NULL DEFAULT 'OK',
+            execution_quality TEXT NOT NULL DEFAULT 'SAMPLED',
+            market_regime TEXT,
+            config_hash TEXT NOT NULL,
+            build_commit TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            features_json TEXT NOT NULL DEFAULT '{}',
+            FOREIGN KEY (book_id) REFERENCES apc_research_books(book_id)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_apc_research_pos_book_symbol_open
+            ON apc_research_positions(book_id, symbol)
+            WHERE status = 'OPEN';
+        CREATE INDEX IF NOT EXISTS idx_apc_research_pos_book_status
+            ON apc_research_positions(book_id, status, entry_ts_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS apc_research_fills (
+            fill_id TEXT PRIMARY KEY,
+            position_id TEXT NOT NULL,
+            book_id TEXT NOT NULL,
+            leg TEXT NOT NULL CHECK (leg IN ('ENTRY', 'TP1', 'TP2', 'SL', 'BE', 'TIMEOUT')),
+            fill_ts_ms INTEGER NOT NULL,
+            fill_ticks INTEGER NOT NULL,
+            fill_price REAL NOT NULL,
+            base_qty REAL NOT NULL,
+            fee_usd REAL NOT NULL,
+            gross_pnl_usd REAL NOT NULL DEFAULT 0.0,
+            net_pnl_usd REAL NOT NULL DEFAULT 0.0,
+            contract_multiplier REAL NOT NULL DEFAULT 1.0,
+            FOREIGN KEY (position_id) REFERENCES apc_research_positions(position_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_apc_research_fills_pos
+            ON apc_research_fills(position_id, fill_ts_ms ASC);
+
+        CREATE TABLE IF NOT EXISTS apc_research_signals (
+            signal_id TEXT PRIMARY KEY,
+            strategy_id TEXT NOT NULL CHECK (strategy_id IN ('APC', 'VEB', 'LSR')),
+            strategy_version TEXT NOT NULL,
+            book_id TEXT NOT NULL,
+            experiment_id TEXT NOT NULL,
+            root_opportunity_id TEXT,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+            reference_exchange TEXT,
+            execution_exchange TEXT,
+            signal_candle_ts_ms INTEGER NOT NULL,
+            signal_available_ts_ms INTEGER NOT NULL,
+            decision_ts_ms INTEGER NOT NULL,
+            expires_ts_ms INTEGER NOT NULL,
+            structural_signal INTEGER NOT NULL DEFAULT 1 CHECK (structural_signal IN (0, 1)),
+            execution_data_available INTEGER NOT NULL DEFAULT 0 CHECK (execution_data_available IN (0, 1)),
+            execution_eligible INTEGER NOT NULL DEFAULT 0 CHECK (execution_eligible IN (0, 1)),
+            economically_feasible INTEGER NOT NULL DEFAULT 0 CHECK (economically_feasible IN (0, 1)),
+            risk_eligible INTEGER NOT NULL DEFAULT 0 CHECK (risk_eligible IN (0, 1)),
+            position_opened INTEGER NOT NULL DEFAULT 0 CHECK (position_opened IN (0, 1)),
+            counterfactual_tracked INTEGER NOT NULL DEFAULT 0 CHECK (counterfactual_tracked IN (0, 1)),
+            reject_reason TEXT,
+            reference_stop_ticks INTEGER,
+            reference_level_ticks INTEGER,
+            entry_ticks INTEGER,
+            market_regime TEXT,
+            config_hash TEXT NOT NULL,
+            build_commit TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            features_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_apc_research_sig_strat_time
+            ON apc_research_signals(strategy_id, decision_ts_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS apc_research_evaluations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            strategy_id TEXT NOT NULL CHECK (strategy_id IN ('APC', 'VEB', 'LSR')),
+            window_bucket_ts INTEGER NOT NULL,
+            symbol TEXT NOT NULL,
+            status TEXT NOT NULL,
+            reject_reason TEXT NOT NULL DEFAULT '',
+            market_regime TEXT NOT NULL DEFAULT 'UNKNOWN',
+            eval_count INTEGER NOT NULL DEFAULT 1,
+            UNIQUE (strategy_id, window_bucket_ts, symbol, status, reject_reason, market_regime)
+        );
+        CREATE INDEX IF NOT EXISTS idx_apc_research_eval_strat_bucket
+            ON apc_research_evaluations(strategy_id, window_bucket_ts DESC);
+        """
     )
 
 

@@ -831,19 +831,25 @@ def mark_trade_entry_notified(trade_id: int) -> bool:
         return bool(cursor.rowcount > 0)
 
 
-def record_trade_data_gap(trade_id: int, gap_sec: int) -> None:
-    """Record a market-data outage for an open trade (RULE 12)."""
+def record_trade_data_gap(
+    trade_id: int,
+    gap_sec: int,
+    *,
+    increment_count: bool = True,
+) -> None:
+    """Record a market-data outage or recovered full gap duration (RULE 12)."""
     gap = max(0, int(gap_sec))
+    inc = 1 if increment_count else 0
     with db.connect() as conn:
         conn.execute(
             """
             UPDATE apc_virtual_trades
-            SET data_gap_count = COALESCE(data_gap_count, 0) + 1,
+            SET data_gap_count = COALESCE(data_gap_count, 0) + ?,
                 max_data_gap_sec = MAX(COALESCE(max_data_gap_sec, 0), ?),
                 trajectory_incomplete = 1
             WHERE id = ?
             """,
-            (gap, int(trade_id)),
+            (inc, gap, int(trade_id)),
         )
 
 
@@ -1988,6 +1994,7 @@ def open_virtual_trade_atomic(
     stop_slip_bps: float = 8.0,
     taker_fee_bps: Optional[float] = None,
     entry_notified: int = 0,
+    contract_spec_json: Optional[str] = None,
 ) -> dict:
     """Atomically validate portfolio invariants and register a virtual trade."""
     if initial_risk_usd is None:
@@ -2106,13 +2113,13 @@ def open_virtual_trade_atomic(
                     candidate_id, profile_id, impulse_close_ts, confirmation_close_ts,
                     candidate_policy_version, execution_policy_version,
                     fill_model_version, risk_model_version, config_hash, build_commit,
-                    entry_notified
+                    entry_notified, contract_spec_json
                 )
                 VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?
+                    ?, ?, ?
                 )
                 """,
                 (
@@ -2183,6 +2190,7 @@ def open_virtual_trade_atomic(
                     config_hash,
                     build_commit,
                     int(bool(entry_notified)),
+                    contract_spec_json,
                 ),
             )
             conn.execute("COMMIT")
@@ -2203,6 +2211,70 @@ def open_virtual_trade_atomic(
             except sqlite3.Error:
                 pass
             raise
+
+
+def get_execution_attempt_summary(
+    candidate_id: str,
+    *,
+    db_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """Separate structural setup, retry rounds, venue attempts and unique venues (#111)."""
+    cid = str(candidate_id or "").strip()
+    if not cid:
+        return {
+            "candidate_id": cid,
+            "STRUCTURAL_SETUP_COUNT": 0,
+            "EXECUTION_RETRY_ROUND_COUNT": 0,
+            "VENUE_ATTEMPT_COUNT": 0,
+            "UNIQUE_EXECUTION_VENUES": 0,
+            "venues": [],
+            "min_attempt_ts_ms": None,
+            "max_attempt_ts_ms": None,
+            "confirmation_close_ts": None,
+            "max_elapsed_from_confirmation_ms": None,
+        }
+    with db.connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT attempt_no, attempt_ts_ms, confirmation_close_ts, venue
+            FROM apc_execution_attempts
+            WHERE candidate_id = ?
+            ORDER BY attempt_ts_ms ASC, id ASC
+            """,
+            (cid,),
+        ).fetchall()
+    if not rows:
+        return {
+            "candidate_id": cid,
+            "STRUCTURAL_SETUP_COUNT": 0,
+            "EXECUTION_RETRY_ROUND_COUNT": 0,
+            "VENUE_ATTEMPT_COUNT": 0,
+            "UNIQUE_EXECUTION_VENUES": 0,
+            "venues": [],
+            "min_attempt_ts_ms": None,
+            "max_attempt_ts_ms": None,
+            "confirmation_close_ts": None,
+            "max_elapsed_from_confirmation_ms": None,
+        }
+    rounds = {int(r["attempt_no"]) for r in rows}
+    venues = sorted({str(r["venue"]).lower() for r in rows if r["venue"]})
+    ts_list = [int(r["attempt_ts_ms"]) for r in rows if r["attempt_ts_ms"] is not None]
+    conf_ts = next((int(r["confirmation_close_ts"]) for r in rows if r["confirmation_close_ts"] is not None), None)
+    max_elapsed = (
+        max(ts_list) - (conf_ts * 1000) if (ts_list and conf_ts is not None) else None
+    )
+    return {
+        "candidate_id": cid,
+        "STRUCTURAL_SETUP_COUNT": 1,
+        "EXECUTION_RETRY_ROUND_COUNT": len(rounds),
+        "VENUE_ATTEMPT_COUNT": len(rows),
+        "UNIQUE_EXECUTION_VENUES": len(venues),
+        "venues": venues,
+        "min_attempt_ts_ms": min(ts_list) if ts_list else None,
+        "max_attempt_ts_ms": max(ts_list) if ts_list else None,
+        "confirmation_close_ts": conf_ts,
+        "max_elapsed_from_confirmation_ms": max_elapsed,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2305,21 +2377,38 @@ def _explain_symbol(raw: Any) -> str:
     return f"{cleaned}USDT"
 
 
+def _has_raw_stage_flag_violation(raw_flags: Mapping[str, Any]) -> bool:
+    """Return True if a later funnel stage is True while an earlier stage is False."""
+    seen_false = False
+    for stage_key, _label in _FUNNEL_STAGE_COUNTERS:
+        val = bool(raw_flags.get(stage_key))
+        if val and seen_false:
+            return True
+        if not val:
+            seen_false = True
+    return False
+
+
 def get_apc_funnel(
     *,
     since_ts: Optional[int] = None,
+    until_ts: Optional[int] = None,
     strategy_version: Optional[str] = APC_STRATEGY_VERSION,
 ) -> dict[str, Any]:
-    """Count monotone unique-candidate funnel stages and separate entities."""
+    """Count monotone unique-candidate funnel stages and separate window activity."""
     since = int(since_ts) if since_ts is not None else None
+    until = int(until_ts) if until_ts is not None else None
     version = _normalize_strategy_version(strategy_version)
-    terminal_placeholders = ", ".join("?" for _ in _TERMINAL_STATE_VALUES)
     with db.connect() as conn:
+        event_filters: list[str] = []
         event_params: list[Any] = []
-        event_where = ""
         if since is not None:
-            event_where = " WHERE event_ts >= ?"
+            event_filters.append("event_ts >= ?")
             event_params.append(since)
+        if until is not None:
+            event_filters.append("event_ts < ?")
+            event_params.append(until)
+        event_where = (" WHERE " + " AND ".join(event_filters)) if event_filters else ""
         event_row = conn.execute(
             "SELECT COUNT(*) AS cnt, COUNT(DISTINCT symbol) AS symbols "
             "FROM apc_market_events" + event_where,
@@ -2333,6 +2422,9 @@ def get_apc_funnel(
         if since is not None:
             cand_filters.append("created_ts >= ?")
             cand_params.append(since)
+        if until is not None:
+            cand_filters.append("created_ts < ?")
+            cand_params.append(until)
         cand_where = (" WHERE " + " AND ".join(cand_filters)) if cand_filters else ""
         candidate_rows = conn.execute(
             "SELECT state, stage_flags_json, hypotheses_evaluated_count, "
@@ -2349,6 +2441,9 @@ def get_apc_funnel(
         if since is not None:
             eval_filters.append("eval_ts >= ?")
             eval_params.append(since)
+        if until is not None:
+            eval_filters.append("eval_ts < ?")
+            eval_params.append(until)
         eval_where = (" WHERE " + " AND ".join(eval_filters)) if eval_filters else ""
         eval_rows = conn.execute(
             "SELECT checks_json, economic_feasibility, config_hash "
@@ -2368,6 +2463,9 @@ def get_apc_funnel(
         if since is not None:
             attempt_filters.append("a.attempt_ts_ms >= ?")
             attempt_params.append(since * 1000)
+        if until is not None:
+            attempt_filters.append("a.attempt_ts_ms < ?")
+            attempt_params.append(until * 1000)
         attempt_where = (
             (" WHERE " + " AND ".join(attempt_filters)) if attempt_filters else ""
         )
@@ -2386,6 +2484,9 @@ def get_apc_funnel(
         if since is not None:
             trade_filters.append("entry_ts >= ?")
             trade_params.append(since)
+        if until is not None:
+            trade_filters.append("entry_ts < ?")
+            trade_params.append(until)
         trade_where = (
             (" WHERE " + " AND ".join(trade_filters)) if trade_filters else ""
         )
@@ -2413,6 +2514,7 @@ def get_apc_funnel(
     missed_confirmation_windows = 0
     api_errors = 0
     mapping_errors = 0
+    raw_stage_flag_violations = 0
     for row in candidate_rows:
         state = str(row["state"] or "")
         if state not in _TERMINAL_STATE_VALUES:
@@ -2423,6 +2525,8 @@ def get_apc_funnel(
             signal_expired_candidates += 1
         raw_flags = _parse_json_any(row["stage_flags_json"], {})
         if isinstance(raw_flags, Mapping):
+            if _has_raw_stage_flag_violation(raw_flags):
+                raw_stage_flag_violations += 1
             # Enforce prefix monotonicity on every candidate to prevent Frankenstein counts.
             flags = apply_stage_prefix(raw_flags)
             for stage_key, label in _FUNNEL_STAGE_COUNTERS:
@@ -2515,6 +2619,186 @@ def get_apc_funnel(
         "missed_confirmation_windows": missed_confirmation_windows,
         "api_errors": api_errors,
         "mapping_errors": mapping_errors,
+        "raw_stage_flag_violations": raw_stage_flag_violations,
+    }
+
+
+def get_apc_funnel_cohort(
+    *,
+    start_ts: int,
+    end_ts: int,
+    strategy_version: Optional[str] = APC_STRATEGY_VERSION,
+) -> dict[str, Any]:
+    """Cohort funnel strictly for candidates with created_ts in [start_ts, end_ts).
+
+    Separates cohort outcomes from carry-over candidates created before start_ts
+    that had activity inside [start_ts, end_ts) so conversion rates never divide
+    cross-cohort flows.
+    """
+    start = int(start_ts)
+    end = int(end_ts)
+    version = _normalize_strategy_version(strategy_version)
+
+    from .diagnostics import apply_stage_prefix, validate_funnel_monotonic
+
+    with db.connect() as conn:
+        cand_filters = ["created_ts >= ?", "created_ts < ?"]
+        cand_params: list[Any] = [start, end]
+        if version is not None:
+            cand_filters.append("strategy_version = ?")
+            cand_params.append(version)
+        cohort_rows = conn.execute(
+            "SELECT candidate_id, state, stage_flags_json, hypotheses_evaluated_count, "
+            "execution_attempts, missed_confirmation_count, api_error_count, mapping_error_count "
+            "FROM apc_candidates WHERE " + " AND ".join(cand_filters),
+            tuple(cand_params),
+        ).fetchall()
+        cohort_ids = [str(r["candidate_id"]) for r in cohort_rows]
+
+        cohort_trades = 0
+        cohort_attempts = 0
+        cohort_venues: set[str] = set()
+        ver_clause_c = " AND c.strategy_version = ?" if version is not None else ""
+        ver_param = [version] if version is not None else []
+        if cohort_ids:
+            trade_sql = (
+                "SELECT COUNT(DISTINCT t.candidate_id) "
+                "FROM apc_virtual_trades t "
+                "JOIN apc_candidates c ON c.candidate_id = t.candidate_id "
+                "WHERE c.created_ts >= ? AND c.created_ts < ?" + ver_clause_c
+            )
+            trade_params: list[Any] = [start, end, *ver_param]
+            if version is not None:
+                trade_sql += " AND t.strategy_version = ?"
+                trade_params.append(version)
+            cohort_trades = int(conn.execute(trade_sql, tuple(trade_params)).fetchone()[0])
+
+            att_rows = conn.execute(
+                "SELECT a.venue FROM apc_execution_attempts a "
+                "JOIN apc_candidates c ON c.candidate_id = a.candidate_id "
+                "WHERE c.created_ts >= ? AND c.created_ts < ?" + ver_clause_c,
+                tuple([start, end, *ver_param]),
+            ).fetchall()
+            cohort_attempts = len(att_rows)
+            for ar in att_rows:
+                if ar["venue"]:
+                    cohort_venues.add(str(ar["venue"]).lower())
+
+        # Carry-over candidates created BEFORE start_ts that remained active or
+        # produced evaluations/attempts/trades inside [start, end).
+        carryover_ids: set[str] = set()
+        for row in conn.execute(
+            "SELECT c.candidate_id FROM apc_candidates c "
+            "WHERE c.created_ts < ? AND ("
+            "  (c.updated_ts >= ? AND c.updated_ts < ?) OR c.state NOT IN ("
+            + ", ".join("?" for _ in _TERMINAL_STATE_VALUES)
+            + ")"
+            ")"
+            + ver_clause_c,
+            tuple([start, start, end, *_TERMINAL_STATE_VALUES, *ver_param]),
+        ).fetchall():
+            carryover_ids.add(str(row["candidate_id"]))
+        for row in conn.execute(
+            "SELECT DISTINCT e.candidate_id FROM apc_evaluations e "
+            "JOIN apc_candidates c ON c.candidate_id = e.candidate_id "
+            "WHERE c.created_ts < ? AND e.eval_ts >= ? AND e.eval_ts < ?" + ver_clause_c,
+            tuple([start, start, end, *ver_param]),
+        ).fetchall():
+            if row["candidate_id"]:
+                carryover_ids.add(str(row["candidate_id"]))
+        for row in conn.execute(
+            "SELECT DISTINCT a.candidate_id FROM apc_execution_attempts a "
+            "JOIN apc_candidates c ON c.candidate_id = a.candidate_id "
+            "WHERE c.created_ts < ? AND a.attempt_ts_ms >= ? AND a.attempt_ts_ms < ?"
+            + ver_clause_c,
+            tuple([start, start * 1000, end * 1000, *ver_param]),
+        ).fetchall():
+            if row["candidate_id"]:
+                carryover_ids.add(str(row["candidate_id"]))
+
+        window_trade_sql = (
+            "SELECT candidate_id FROM apc_virtual_trades WHERE entry_ts >= ? AND entry_ts < ?"
+        )
+        window_trade_params: list[Any] = [start, end]
+        if version is not None:
+            window_trade_sql += " AND strategy_version = ?"
+            window_trade_params.append(version)
+        window_trade_rows = conn.execute(
+            window_trade_sql, tuple(window_trade_params)
+        ).fetchall()
+        cohort_id_set = set(cohort_ids)
+        window_opened_total = len(window_trade_rows)
+        window_opened_from_carryover = sum(
+            1
+            for r in window_trade_rows
+            if r["candidate_id"] is None or str(r["candidate_id"]) not in cohort_id_set
+        )
+        for r in window_trade_rows:
+            cid = r["candidate_id"]
+            if cid is not None and str(cid) not in cohort_id_set:
+                carryover_ids.add(str(cid))
+
+    stage_counts = {label: 0 for _, label in _FUNNEL_STAGE_COUNTERS}
+    unfinished = 0
+    rejected = 0
+    expired = 0
+    signal_expired = 0
+    signals = 0
+    hypotheses_evaluated = 0
+    raw_violations = 0
+    for row in cohort_rows:
+        state = str(row["state"] or "")
+        if state not in _TERMINAL_STATE_VALUES:
+            unfinished += 1
+        elif state == "REJECTED":
+            rejected += 1
+        elif state == "EXPIRED":
+            expired += 1
+        elif state == "SIGNAL_EXPIRED":
+            signal_expired += 1
+        elif state == "SIGNAL":
+            signals += 1
+        hypotheses_evaluated += int(row["hypotheses_evaluated_count"] or 0)
+        raw_flags = _parse_json_any(row["stage_flags_json"], {})
+        if isinstance(raw_flags, Mapping):
+            if _has_raw_stage_flag_violation(raw_flags):
+                raw_violations += 1
+            flags = apply_stage_prefix(raw_flags)
+            for stage_key, label in _FUNNEL_STAGE_COUNTERS:
+                if bool(flags.get(stage_key)):
+                    stage_counts[label] += 1
+
+    sequential_order = ("cohort_candidates",) + tuple(
+        label for _, label in _FUNNEL_STAGE_COUNTERS
+    )
+    sequential_funnel = {"cohort_candidates": len(cohort_rows), **stage_counts}
+    validate_funnel_monotonic(sequential_funnel, sequential_order)
+    cohort_n = len(cohort_rows)
+    # Count trades opened from cohort (from virtual_trades or opened_trades stage)
+    opened_from_cohort = max(cohort_trades, int(stage_counts.get("opened_trades", 0)))
+    conversion_rate = (
+        round(opened_from_cohort / cohort_n, 6) if cohort_n > 0 else None
+    )
+
+    return {
+        "window_start_ts": start,
+        "window_end_ts": end,
+        "cohort_candidates": cohort_n,
+        "unfinished_candidates": unfinished,
+        "rejected_candidates": rejected,
+        "expired_candidates": expired,
+        "signal_expired_candidates": signal_expired,
+        "signal_candidates": signals,
+        "opened_trades_from_cohort": opened_from_cohort,
+        "cohort_conversion_rate": conversion_rate,
+        "cohort_hypotheses_evaluated": hypotheses_evaluated,
+        "cohort_execution_attempts": cohort_attempts,
+        "cohort_venues_attempted": sorted(cohort_venues),
+        "sequential_funnel": sequential_funnel,
+        "raw_stage_flag_violations": raw_violations,
+        "carryover_candidates_active_in_window": len(carryover_ids),
+        "window_opened_trades_total": window_opened_total,
+        "window_opened_trades_from_carryover": window_opened_from_carryover,
     }
 
 
@@ -3383,6 +3667,7 @@ __all__ = [
     "get_apc_summary",
     "get_apc_diagnostics",
     "get_apc_funnel",
+    "get_apc_funnel_cohort",
     "get_apc_desync_stats",
     "get_apc_nearmiss",
     "get_apc_symbol_explain",

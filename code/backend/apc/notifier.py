@@ -15,7 +15,9 @@ import httpx
 from backend import db
 
 from .engine import APC_VERSION, ticks_to_price
+from .effective_config import resolve_build_commit
 from .market_data import APCMarketDataProvider
+from .research import MultiStrategyFeatureFlags, ResearchRuntimeCoordinator
 from .runner import APCShadowRunner, RunnerConfig
 from .storage import (
     get_open_virtual_trades,
@@ -928,40 +930,62 @@ def format_diagnostics_message(diag: dict) -> str:
     net_r_ex2 = live.get("net_r_ex_top2")
     net_pnl_ex2 = live.get("net_pnl_ex_top2_usd")
     ready = bool(live.get("ready_for_live"))
+    sample_status = (
+        "NOT_OBSERVED"
+        if trades_cnt <= 0
+        else ("INSUFFICIENT_DATA" if trades_cnt < target else "OBSERVED")
+    )
     criteria = [
         (
             f"Сделок: {trades_cnt}/{target}",
             trades_cnt >= target,
+            False,
         ),
         (
             f"Expectancy R: {_diag_text_num(exp_r, 2, True)}R (цель ≥ 0.18R)",
             _finite(exp_r) and float(exp_r) >= 0.18,
+            True,
         ),
         (
             f"Profit Factor: {_fmt_factor(pf)} (цель ≥ 1.35)",
             _finite(pf) and float(pf) >= 1.35,
+            True,
         ),
         (
             f"Timeout: {_diag_text_pct(timeout_share)} (цель ≤ 20.0%)",
             _finite(timeout_share) and float(timeout_share) <= 20.0,
+            True,
         ),
         (
             f"Net R без топ-2: {_diag_text_num(net_r_ex2, 2, True)}R",
             _finite(net_r_ex2) and float(net_r_ex2) > 0,
+            True,
         ),
         (
             f"Net PnL без топ-2: {_signed_money(net_pnl_ex2)}",
+            _finite(net_pnl_ex2) and float(net_pnl_ex2) > 0,
             True,
         ),
         (
             f"Макс. серия убытков: {int(live.get('max_losing_streak') or 0)}",
+            None,
             True,
         ),
     ]
     lines.append(f"Готовность к Live ({trades_cnt}/{target} сделок)")
-    for text, ok in criteria:
-        lines.append(f"{'✅' if ok else '⛔'} {text}")
-    lines.append("✅ ГОТОВО к Live" if ready else "⛔ РАНО к Live")
+    for text, ok, requires_sample in criteria:
+        if requires_sample and sample_status != "OBSERVED":
+            lines.append(f"⏳ {text} [{sample_status}]")
+        elif ok is None:
+            lines.append(f"ℹ️ {text}")
+        else:
+            lines.append(f"{'✅' if ok else '⛔'} {text}")
+    if sample_status == "NOT_OBSERVED":
+        lines.append("⛔ РАНО к Live (NOT_OBSERVED)")
+    elif sample_status == "INSUFFICIENT_DATA":
+        lines.append("⛔ РАНО к Live (INSUFFICIENT_DATA)")
+    else:
+        lines.append("✅ ГОТОВО к Live" if ready else "⛔ РАНО к Live")
     return _clip_message("\n".join(lines))
 
 
@@ -1017,32 +1041,84 @@ class APCBackgroundWorker:
         runner: Optional[APCShadowRunner] = None,
         send_message: Optional[Callable[[int, str], Any]] = None,
         poll_interval_sec: Optional[float] = None,
+        position_poll_interval_sec: Optional[float] = None,
+        research_flags: Optional[MultiStrategyFeatureFlags] = None,
+        research_coordinator: Optional[Any] = None,
     ) -> None:
         self.config = config or RunnerConfig.from_env()
         self._provider = provider
         self._runner = runner
         self._send_message = send_message
+        self.research_flags = (
+            research_flags
+            if research_flags is not None
+            else MultiStrategyFeatureFlags.from_env()
+        )
+        self._research_coordinator = research_coordinator
         if poll_interval_sec is not None:
             self.poll_interval_sec = float(poll_interval_sec)
         elif str(os.getenv("APC_POLL_INTERVAL_SEC", "") or "").strip():
             self.poll_interval_sec = float(get_apc_poll_interval_sec())
         else:
             self.poll_interval_sec = float(self.config.poll_interval_sec)
+        if position_poll_interval_sec is not None:
+            self.position_poll_interval_sec = max(0.005, float(position_poll_interval_sec))
+        else:
+            sla = float(getattr(self.config, "position_poll_sla_sec", 2.0) or 2.0)
+            self.position_poll_interval_sec = max(0.25, min(self.poll_interval_sec, sla))
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._monitor_thread: Optional[threading.Thread] = None
+        self._research_thread: Optional[threading.Thread] = None
+        self.research_poll_interval_sec = 5.0
         self._last_fast_scan_ts: Optional[float] = None
         if self._runner is None and self._provider is not None:
             self._runner = self._build_runner(self._provider)
 
+    def _research_flags_active(self) -> bool:
+        f = self.research_flags
+        return bool(f.opportunity_tracker_enabled or f.veb_enabled or f.lsr_enabled)
+
+    def _build_research_coordinator(self, provider: Any) -> Optional[Any]:
+        if self._research_coordinator is not None:
+            return self._research_coordinator
+        if not self._research_flags_active():
+            return None
+        coord = ResearchRuntimeCoordinator(
+            provider=provider,
+            runner_config=self.config,
+            flags=self.research_flags,
+            build_commit=resolve_build_commit(None),
+            on_notification=self._broadcast,
+        )
+        self._research_coordinator = coord
+        return coord
+
     def _build_runner(self, provider: Any) -> APCShadowRunner:
-        return APCShadowRunner(
+        coord = self._build_research_coordinator(provider)
+        tracker = getattr(coord, "opportunity_tracker", None) if coord is not None else None
+        runner = APCShadowRunner(
             config=self.config,
             market_data=provider,
             on_signal_opened=self._on_signal_opened,
             on_trade_closed=self._on_trade_closed,
             on_trade_tp1=self._on_trade_tp1,
             on_trade_tp2=self._on_trade_tp2,
+            opportunity_tracker=tracker,
         )
+        if coord is not None and hasattr(runner, "_config_hash"):
+            try:
+                cfg_hash = runner._config_hash()
+                coord._config_hash = cfg_hash
+                if tracker is not None:
+                    tracker._config_hash = cfg_hash
+            except Exception:
+                pass
+        return runner
+
+    @property
+    def research_coordinator(self) -> Optional[Any]:
+        return self._research_coordinator
 
     def _ensure_runner(self) -> APCShadowRunner:
         if self._runner is None:
@@ -1196,12 +1272,20 @@ class APCBackgroundWorker:
 
     def run_once(self, now_ts: Optional[int] = None) -> None:
         runner = self._ensure_runner()
-        # Priority 1 (RULE 18): protect and account open positions first.
+        coord = self._research_coordinator
+        now_ms = int(now_ts * 1000) if now_ts is not None else int(time.time() * 1000)
+        # Priority 1 (RULE 18 / RULE 29): protect and account open positions first.
         try:
             if get_open_virtual_trades():
                 runner.poll_open_trades(now_ts=now_ts)
         except Exception:
             logger.exception("APC priority poll_open_trades failed")
+        if coord is not None:
+            try:
+                if coord.has_open_research_positions():
+                    coord.poll_open_research_positions(now_ts_ms=now_ms)
+            except Exception:
+                logger.exception("APC priority poll_open_research_positions failed")
         # Deliver signal cards that were committed but not confirmed sent before
         # a restart (entry_notified == 0), exactly once.
         self._deliver_unnotified_entries()
@@ -1234,6 +1318,125 @@ class APCBackgroundWorker:
             runner.poll_open_trades(now_ts=now_ts)
         except Exception:
             logger.exception("APC poll_open_trades failed")
+        if coord is not None and not self.is_research_running:
+            if not is_apc_paused() and (
+                getattr(coord.flags, "veb_enabled", False)
+                or getattr(coord.flags, "lsr_enabled", False)
+            ):
+                try:
+                    btc_shock = (
+                        bool(runner.is_btc_shock_active(now_ts=now_ts))
+                        if hasattr(runner, "is_btc_shock_active")
+                        else False
+                    )
+                    coord.step_research_strategies(
+                        now_ts_ms=now_ms,
+                        btc_shock_active=btc_shock,
+                    )
+                except Exception:
+                    logger.exception("APC research step_research_strategies failed")
+            if getattr(getattr(coord, "opportunity_tracker", None), "enabled", False):
+                try:
+                    coord.step_opportunity_streams(now_ts_ms=now_ms)
+                except Exception:
+                    logger.exception("APC research step_opportunity_streams failed")
+
+    def _monitor_loop(self) -> None:
+        """Independent Priority-1 position monitoring loop (RULE 18 / Gate 3A).
+
+        Runs on its own deadline-paced cadence so slow candidate evaluation
+        inside step() or fast_scan_market() cannot block open-position SL/TP
+        protection or breach p95/p99 monitoring SLA.
+        """
+        interval = max(0.005, float(self.position_poll_interval_sec))
+        while not self._stop_event.is_set():
+            tick_start = time.monotonic()
+            try:
+                runner = self._runner
+                if runner is not None and get_open_virtual_trades():
+                    runner.poll_open_trades()
+            except Exception:
+                logger.exception("APC dedicated monitor poll_open_trades failed")
+            try:
+                coord = self._research_coordinator
+                if coord is not None and coord.has_open_research_positions():
+                    coord.poll_open_research_positions()
+            except Exception:
+                logger.exception("APC dedicated monitor poll_open_research_positions failed")
+            wait_sec = max(0.0, interval - (time.monotonic() - tick_start))
+            if self._stop_event.wait(wait_sec):
+                break
+
+    def _research_loop(self) -> None:
+        """Isolated daemon loop for VEB/LSR closed-bar scanning & stream polling (v1.2.5.6).
+
+        Prevents multi-symbol 5m/15m candle fetches from blocking the 1m APC BASELINE step.
+        """
+        interval = max(0.05, float(self.research_poll_interval_sec))
+        while not self._stop_event.is_set():
+            tick_start = time.monotonic()
+            coord = self._research_coordinator
+            runner = self._runner
+            if coord is not None:
+                now_ms = int(time.time() * 1000)
+                if not is_apc_paused() and (
+                    getattr(coord.flags, "veb_enabled", False)
+                    or getattr(coord.flags, "lsr_enabled", False)
+                ):
+                    try:
+                        btc_shock = (
+                            bool(runner.is_btc_shock_active())
+                            if runner is not None and hasattr(runner, "is_btc_shock_active")
+                            else False
+                        )
+                        coord.step_research_strategies(
+                            now_ts_ms=now_ms,
+                            btc_shock_active=btc_shock,
+                        )
+                    except Exception:
+                        logger.exception("APC research-worker step_research_strategies failed")
+                if getattr(getattr(coord, "opportunity_tracker", None), "enabled", False):
+                    try:
+                        coord.step_opportunity_streams(now_ts_ms=now_ms)
+                    except Exception:
+                        logger.exception("APC research-worker step_opportunity_streams failed")
+            wait_sec = max(0.0, interval - (time.monotonic() - tick_start))
+            if self._stop_event.wait(wait_sec):
+                break
+
+    def _start_research_thread(self) -> None:
+        if self._research_coordinator is None:
+            return
+        if self._research_thread is not None and self._research_thread.is_alive():
+            return
+        self._research_thread = threading.Thread(
+            target=self._research_loop,
+            name="apc-research-worker",
+            daemon=True,
+        )
+        self._research_thread.start()
+
+    def _stop_research_thread(self, timeout: float = 5.0) -> None:
+        rt = self._research_thread
+        if rt is not None and rt.is_alive():
+            rt.join(timeout=timeout)
+        self._research_thread = None
+
+    def _start_monitor_thread(self) -> None:
+        if self._monitor_thread is not None and self._monitor_thread.is_alive():
+            return
+        self._monitor_thread = threading.Thread(
+            target=self._monitor_loop,
+            name="apc-position-monitor",
+            daemon=True,
+        )
+        self._monitor_thread.start()
+
+    def _stop_monitor_thread(self, timeout: float = 5.0) -> None:
+        monitor = self._monitor_thread
+        if monitor is not None and monitor.is_alive():
+            monitor.join(timeout=timeout)
+        self._monitor_thread = None
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
@@ -1247,10 +1450,24 @@ class APCBackgroundWorker:
                 with httpx.Client(timeout=4.5) as client:
                     provider = APCMarketDataProvider(http_client=client)
                     self._runner = self._build_runner(provider)
-                    self._loop()
+                    self._start_monitor_thread()
+                    self._start_research_thread()
+                    try:
+                        self._loop()
+                    finally:
+                        self._stop_event.set()
+                        self._stop_research_thread(timeout=5.0)
+                        self._stop_monitor_thread(timeout=5.0)
             else:
                 self._ensure_runner()
-                self._loop()
+                self._start_monitor_thread()
+                self._start_research_thread()
+                try:
+                    self._loop()
+                finally:
+                    self._stop_event.set()
+                    self._stop_research_thread(timeout=5.0)
+                    self._stop_monitor_thread(timeout=5.0)
         except Exception:
             logger.exception("APC background worker stopped unexpectedly")
 
@@ -1268,11 +1485,21 @@ class APCBackgroundWorker:
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
+        self._stop_research_thread(timeout=timeout)
+        self._stop_monitor_thread(timeout=timeout)
         self._thread = None
 
     @property
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def is_monitor_running(self) -> bool:
+        return self._monitor_thread is not None and self._monitor_thread.is_alive()
+
+    @property
+    def is_research_running(self) -> bool:
+        return self._research_thread is not None and self._research_thread.is_alive()
 
 
 __all__ = [

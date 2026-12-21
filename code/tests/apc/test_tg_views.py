@@ -87,22 +87,29 @@ def _make_full_checks(
     extra_insuff: tuple[str, ...] = (),
 ) -> dict:
     base_items = {
-        "candles_continuity": ("DATA", CHECK_PASS),
-        "quote_freshness": ("DATA", CHECK_PASS),
+        "candles_data": ("DATA", CHECK_PASS),
+        "symbol_mapping": ("DATA", CHECK_PASS),
         "event_validity": ("EVENT", CHECK_PASS),
         "atr": ("IMPULSE", CHECK_PASS),
         "rvol": ("IMPULSE", CHECK_PASS),
         "impulse_atr": ("IMPULSE", CHECK_PASS),
         "body_ratio": ("IMPULSE", CHECK_PASS),
         "breakout": ("IMPULSE", CHECK_PASS),
+        "direction_conflict": ("IMPULSE", CHECK_PASS),
         "pullback": ("PULLBACK", CHECK_PASS),
         "confirmation": ("CONFIRMATION", CHECK_PASS),
+        "quote_sync": ("EXECUTION", CHECK_PASS),
         "spread": ("EXECUTION", CHECK_PASS),
         "basis": ("EXECUTION", CHECK_PASS),
+        "entry_deviation": ("EXECUTION", CHECK_PASS),
+        "position_size": ("EXECUTION", CHECK_PASS),
+        "stop_range": ("ECONOMICS", CHECK_PASS),
         "friction": ("ECONOMICS", CHECK_PASS),
         "target": ("ECONOMICS", CHECK_PASS),
         "score": ("ECONOMICS", CHECK_PASS),
-        "risk": ("RISK", CHECK_PASS),
+        "liquidity_24h": ("CONTEXT", CHECK_PASS),
+        "btc_shock": ("CONTEXT", CHECK_PASS),
+        "portfolio_risk": ("RISK", CHECK_PASS),
     }
     items: dict[str, dict] = {}
     for k, (grp, st) in base_items.items():

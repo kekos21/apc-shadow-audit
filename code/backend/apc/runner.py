@@ -17,10 +17,21 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Mapping, Optional
+import uuid
 
 from backend import db
 
 from . import market_data as market_data_mod
+from .barrier_tracker import MarketStreamKey, TrajectoryKind
+from .sampling import (
+    SamplingCohort,
+    StopModelVersion,
+    build_causal_entry_anchor,
+    build_impulse_hypothesis_id,
+    build_root_opportunity_id,
+    compute_e0_stop_ticks,
+    compute_e1_stop_ticks,
+)
 from .engine import (
     APC_VERSION,
     SIGNAL_MODEL_VERSION,
@@ -42,13 +53,19 @@ from .engine import (
 from .market_data import (
     ContractMeta,
     MarketDataError,
+    REJECT_INVALID_EXECUTION_QUOTE,
+    REJECT_STALE_EXECUTION_QUOTE,
     RawCandle,
     SYNC_OK,
     SynchronizedQuoteResult,
     TS_RELIABLE,
+    TS_SOURCE_EXCHANGE_EVENT,
     TS_SOURCE_LOCAL_RECEIVE,
+    TS_UNKNOWN,
     VenueQuoteSnapshot,
+    reevaluate_synchronized_quote_at,
 )
+from .effective_config import resolve_build_commit
 from .lifecycle import (
     APCCandidateRecord,
     CANDIDATE_POLICY_VERSION,
@@ -80,6 +97,7 @@ from .diagnostics import (
     CHECK_FAIL,
     CHECK_PASS,
     FUNNEL_STAGE_KEYS,
+    aggregate_monitoring_journal,
     build_diagnostic_report,
     merge_stage_flags,
     update_candidate_stage_flags,
@@ -686,17 +704,30 @@ class APCShadowRunner:
         on_trade_tp2: Optional[Callable[[dict[str, Any]], None]] = None,
         clock_ms_fn: Optional[Callable[[], int]] = None,
         clock_fn: Optional[Callable[[], float]] = None,
+        monotonic_fn: Optional[Callable[[], float]] = None,
+        build_commit: Optional[str] = None,
+        opportunity_tracker: Optional[Any] = None,
     ) -> None:
         self.config = config or RunnerConfig.from_env()
         self.market_data = market_data or market_data_mod.APCMarketDataProvider()
+        self.opportunity_tracker = opportunity_tracker
         self._on_signal_opened = on_signal_opened
         self._on_trade_closed = on_trade_closed
         self._on_trade_tp1 = on_trade_tp1
         self._on_trade_tp2 = on_trade_tp2
         self._clock_ms_fn = clock_ms_fn
         self._clock_fn = clock_fn
+        self._monotonic = monotonic_fn if monotonic_fn is not None else time.monotonic
+        self._build_commit = resolve_build_commit(build_commit)
+        self._run_id = uuid.uuid4().hex[:12]
+        start_ms, start_sec = self._resolve_now()
+        self._run_started_ts_ms = int(start_ms)
+        self._run_started_ts_utc = datetime.fromtimestamp(
+            int(start_sec), tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         self._lock = threading.Lock()
+        self._poll_lock = threading.Lock()
         self._pending: dict[str, dict[str, Any]] = {}
         self._symbol_exchange: dict[str, str] = {}
         self._symbol_cooldown_until: dict[str, int] = {}
@@ -727,6 +758,10 @@ class APCShadowRunner:
         self._ingest_notifications: list[dict[str, Any]] = []
         self._trade_gap_state: dict[int, int] = {}
         self._trade_last_poll_ts: dict[int, int] = {}
+        self._position_monitor: dict[int, dict[str, Any]] = {}
+        self._monitoring_events: deque[dict[str, Any]] = deque(maxlen=5000)
+        self._restored_trade_ids: set[int] = set()
+        self._episode_seq: int = 0
         self._db_health: dict[str, Any] = {
             "ok": True,
             "last_error": None,
@@ -738,6 +773,9 @@ class APCShadowRunner:
         self._last_step_ts: Optional[int] = None
         self._last_loop_latency_ms: Optional[float] = None
         self._eval_started_monotonic: Optional[float] = None
+        # v1.2.5.5 OpportunityTracker causal hook deduplication (no-op when disabled).
+        self._candidate_root_ids: dict[str, str] = {}
+        self._tracked_anchor_keys: set[tuple[str, str, int]] = set()
         self._diag_snapshots: dict[str, dict[str, Any]] = {}
         self._accounting_halt: bool = False
         self._accounting_error_count: int = 0
@@ -751,6 +789,14 @@ class APCShadowRunner:
     # ------------------------------------------------------------------
 
     def _restore_state(self) -> None:
+        try:
+            open_existing = storage.get_open_virtual_trades()
+            for ot in open_existing:
+                tid = int(ot.get("id") or 0)
+                if tid > 0:
+                    self._restored_trade_ids.add(tid)
+        except Exception:
+            pass
         try:
             trades = storage.get_recent_closed_trades(limit=20)
         except Exception:
@@ -833,6 +879,137 @@ class APCShadowRunner:
             return cur_ms, cur_ms // 1000
         cur_ms = time.time_ns() // 1_000_000
         return cur_ms, cur_ms // 1000
+
+    def _refresh_clock(
+        self,
+        cur_ms: int,
+        cur_sec: int,
+        *,
+        fixed_time: bool,
+    ) -> tuple[int, int]:
+        if fixed_time:
+            return int(cur_ms), int(cur_sec)
+        return self._resolve_now()
+
+    def _register_trade_monitor(
+        self,
+        trade_id: int,
+        *,
+        signal_id: str,
+        exchange: str,
+        symbol: str,
+        entry_ts_ms: int,
+        restarted: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            existing = self._position_monitor.get(int(trade_id))
+            if existing is not None:
+                return existing
+            state = {
+                "trade_id": int(trade_id),
+                "signal_id": str(signal_id),
+                "exchange": str(exchange).lower(),
+                "symbol": str(symbol),
+                "entry_ts_ms": int(entry_ts_ms),
+                "restarted": bool(restarted),
+                "first_poll_seen": False,
+                "first_interval_ms": None,
+                "last_valid_ts_ms": None,
+                "last_valid_quote_ts_ms": None,
+                "last_valid_age_ms": None,
+                "last_poll_started_ts_ms": None,
+                "last_state_update_ts_ms": None,
+                "valid_intervals_ms": [],
+                "poll_started_intervals_ms": [],
+                "successful_quote_intervals_ms": [],
+                "position_state_update_intervals_ms": [],
+                "attempt_count": 0,
+                "valid_observation_count": 0,
+                "invalid_observation_count": 0,
+                "error_count": 0,
+                "episode_count": 0,
+                "active_episode_id": None,
+                "active_episode_start_ms": None,
+                "max_gap_ms": 0,
+                "gaps_over_10s": 0,
+                "invalid_reasons": {},
+                "timeout_delayed_sec": 0,
+                "restarted_gaps_excluded": 0,
+                "closed": False,
+            }
+            self._position_monitor[int(trade_id)] = state
+            return state
+
+    def _append_monitoring_event(self, event: dict[str, Any]) -> None:
+        enriched = {
+            "run_id": self._run_id,
+            "build_commit": self._build_commit,
+            "config_hash": self._config_hash(),
+            "strategy_version": APC_VERSION,
+            "run_started_ts_utc": self._run_started_ts_utc,
+            **event,
+        }
+        with self._lock:
+            self._monitoring_events.append(enriched)
+
+    def get_monitoring_events(self) -> list[dict[str, Any]]:
+        """Return anonymized structured monitoring and step-latency events."""
+        with self._lock:
+            return [dict(ev) for ev in self._monitoring_events]
+
+    def get_position_monitoring_metrics(
+        self,
+        now_ms: Optional[int] = None,
+    ) -> dict[int, dict[str, Any]]:
+        """Return per-position monitoring interval, gap, episode, and open-tail metrics."""
+        ref_ms = int(now_ms) if now_ms is not None else self._resolve_now()[0]
+        result: dict[int, dict[str, Any]] = {}
+        with self._lock:
+            for tid, st in self._position_monitor.items():
+                intervals = list(st["valid_intervals_ms"])
+                last_valid = st["last_valid_ts_ms"]
+                anchor_ms = (
+                    int(last_valid)
+                    if last_valid is not None
+                    else (None if st["restarted"] else int(st["entry_ts_ms"]))
+                )
+                open_tail = (
+                    max(0, ref_ms - anchor_ms)
+                    if (not st["closed"] and anchor_ms is not None)
+                    else 0
+                )
+                max_valid_interval = max(intervals) if intervals else 0
+                max_gap = max(int(st["max_gap_ms"]), int(max_valid_interval))
+                result[int(tid)] = {
+                    "trade_id": int(tid),
+                    "signal_id": st["signal_id"],
+                    "exchange": st["exchange"],
+                    "symbol": st["symbol"],
+                    "entry_ts_ms": int(st["entry_ts_ms"]),
+                    "attempt_count": int(st["attempt_count"]),
+                    "valid_observation_count": int(st["valid_observation_count"]),
+                    "invalid_observation_count": int(st["invalid_observation_count"]),
+                    "error_count": int(st["error_count"]),
+                    "episode_count": int(st["episode_count"]),
+                    "first_interval_ms": st["first_interval_ms"],
+                    "valid_intervals_ms": intervals,
+                    "poll_started_intervals_ms": list(st["poll_started_intervals_ms"]),
+                    "successful_quote_intervals_ms": list(st["successful_quote_intervals_ms"]),
+                    "position_state_update_intervals_ms": list(
+                        st["position_state_update_intervals_ms"]
+                    ),
+                    "max_valid_interval_ms": int(max_valid_interval),
+                    "last_valid_ts_ms": last_valid,
+                    "last_valid_age_ms": st["last_valid_age_ms"],
+                    "max_gap_ms": int(max_gap),
+                    "open_tail_ms": int(open_tail),
+                    "gaps_over_10s": int(st["gaps_over_10s"]),
+                    "invalid_reasons": dict(st["invalid_reasons"]),
+                    "timeout_delayed_sec": int(st["timeout_delayed_sec"]),
+                    "restarted_gaps_excluded": int(st["restarted_gaps_excluded"]),
+                    "closed": bool(st["closed"]),
+                }
+        return result
 
     def _lifecycle_cfg(self) -> LifecycleConfig:
         return LifecycleConfig(
@@ -922,14 +1099,21 @@ class APCShadowRunner:
         started = self._eval_started_monotonic
         if started is None:
             return 0
-        return max(0, int(round((time.monotonic() - started) * 1000)))
+        return max(0, int(round((self._monotonic() - started) * 1000)))
 
     def _record_step_latency(self, cur_sec: int, started: float) -> None:
-        elapsed_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+        elapsed_ms = max(0.0, (self._monotonic() - started) * 1000.0)
         with self._lock:
             self._last_step_ts = int(cur_sec)
             self._last_loop_latency_ms = round(elapsed_ms, 3)
             self._step_latency_samples.append(elapsed_ms)
+        self._append_monitoring_event(
+            {
+                "event_type": "step_latency",
+                "ts_ms": int(cur_sec) * 1000,
+                "step_latency_ms": round(elapsed_ms, 3),
+            }
+        )
 
     def _diag_context(
         self,
@@ -1323,6 +1507,7 @@ class APCShadowRunner:
             "fill_model_version": FILL_MODEL_VERSION,
             "risk_model_version": RISK_MODEL_VERSION,
             "config_hash": self._config_hash(),
+            "build_commit": self._build_commit,
             "structural_signal": bool(structural_signal),
             "executable_signal": bool(executable_signal),
             "execution_attempt_no": (
@@ -1672,7 +1857,41 @@ class APCShadowRunner:
                 self._preferred_venue_hints[candidate_id] = preferred_hint
                 self._preferred_venue_hints_by_symbol[symbol] = preferred_hint
 
+            root_opportunity_id: Optional[str] = None
+            if self._tracker_enabled():
+                try:
+                    event_ms = int(event_ts) * 1000
+                    recv_ms = max(event_ms, int(received_ts) * 1000)
+                    root_opportunity_id = self.opportunity_tracker.register_root_opportunity(
+                        primary_event_id=str(event_id),
+                        symbol=symbol,
+                        direction=direction_norm,
+                        registered_market_ts_ms=event_ms,
+                        registered_available_ts_ms=recv_ms,
+                        primary_trigger_source=source,
+                        reference_exchange=entry["venue"] or exchange,
+                        metadata={
+                            "event_type": event_type,
+                            "vol_24h_usd": vol_24h_usd,
+                            "candidate_id": candidate_id,
+                        },
+                    )
+                    if root_opportunity_id:
+                        self._candidate_root_ids[candidate_id] = root_opportunity_id
+                except Exception:
+                    logger.debug("OpportunityTracker ROOT registration skipped", exc_info=True)
+
             if low_liquidity:
+                if root_opportunity_id and self._tracker_enabled():
+                    try:
+                        self.opportunity_tracker.update_root_baseline_outcome(
+                            root_opportunity_id,
+                            baseline_outcome="REJECTED",
+                            baseline_reject_reason="LOW_LIQUIDITY_24H",
+                            baseline_stage_reached="LIQUIDITY_FILTER",
+                        )
+                    except Exception:
+                        pass
                 self._record_evaluation(
                     entry,
                     now,
@@ -1694,6 +1913,16 @@ class APCShadowRunner:
                 continue
 
             if int(event_ts) > now:
+                if root_opportunity_id and self._tracker_enabled():
+                    try:
+                        self.opportunity_tracker.update_root_baseline_outcome(
+                            root_opportunity_id,
+                            baseline_outcome="REJECTED",
+                            baseline_reject_reason="INVALID_EVENT_TIME",
+                            baseline_stage_reached="INGESTION",
+                        )
+                    except Exception:
+                        pass
                 self._record_evaluation(
                     entry,
                     now,
@@ -1741,6 +1970,16 @@ class APCShadowRunner:
                 + int(self.config.engine_config.entry_ttl_sec)
             )
             if stale_for_registration:
+                if root_opportunity_id and self._tracker_enabled():
+                    try:
+                        self.opportunity_tracker.update_root_baseline_outcome(
+                            root_opportunity_id,
+                            baseline_outcome="REJECTED",
+                            baseline_reject_reason="SIGNAL_EXPIRED",
+                            baseline_stage_reached="REGISTRATION_TTL",
+                        )
+                    except Exception:
+                        pass
                 self._record_evaluation(
                     entry,
                     now,
@@ -2926,6 +3165,266 @@ class APCShadowRunner:
                 return "MAX_DAILY_LOSS"
         return None
 
+    def _tracker_enabled(self) -> bool:
+        return bool(
+            self.opportunity_tracker is not None
+            and getattr(self.opportunity_tracker, "enabled", False)
+        )
+
+    def is_btc_shock_active(self, now_ts: Optional[int] = None) -> bool:
+        cur_sec = int(now_ts) if now_ts is not None else int(self._resolve_now()[1])
+        with self._lock:
+            return cur_sec < int(self._btc_shock_until_ts)
+
+    def _resolve_root_id_for_candidate(self, candidate: APCCandidateRecord) -> Optional[str]:
+        if not self._tracker_enabled():
+            return None
+        root_id = self._candidate_root_ids.get(candidate.candidate_id)
+        if root_id:
+            return root_id
+        try:
+            event_ms = int(candidate.event_market_ts) * 1000
+            recv_ms = int(candidate.event_received_ts or candidate.event_market_ts) * 1000
+            root_id = self.opportunity_tracker.register_root_opportunity(
+                primary_event_id=str(candidate.primary_event_id),
+                symbol=str(candidate.symbol),
+                direction=str(candidate.direction),
+                registered_market_ts_ms=event_ms,
+                registered_available_ts_ms=max(event_ms, recv_ms),
+                primary_trigger_source="apc_candidate_recovery",
+                reference_exchange=candidate.locked_reference_exchange,
+            )
+            if root_id:
+                self._candidate_root_ids[candidate.candidate_id] = root_id
+                return root_id
+        except Exception:
+            logger.debug("OpportunityTracker root recovery skipped", exc_info=True)
+        return build_root_opportunity_id(
+            primary_event_id=str(candidate.primary_event_id),
+            symbol=str(candidate.symbol),
+            direction=str(candidate.direction),
+            registered_market_ts_ms=int(candidate.event_market_ts) * 1000,
+        )
+
+    def _track_candidate_anchors_on_candles(
+        self,
+        *,
+        candidate: APCCandidateRecord,
+        outcome: Any,
+        raw_candles: Sequence[RawCandle],
+        ref_meta: Optional[ContractMeta],
+        cur_sec: int,
+        baseline_result: Optional[Any] = None,
+    ) -> None:
+        """Causal E0 / E1 / E2 anchor hooks (v1.2.5.5); strictly read-only wrt BASELINE."""
+        if not self._tracker_enabled():
+            return
+        try:
+            root_id = self._resolve_root_id_for_candidate(candidate)
+            if not root_id or candidate.impulse_close_ts is None:
+                return
+            imp_close = int(candidate.impulse_close_ts)
+            imp_open = int(candidate.impulse_open_ts or (imp_close - 60))
+            ref_ex = str(candidate.locked_reference_exchange or "binance").lower()
+            by_ts = {int(c.ts): c for c in raw_candles}
+            imp_candle = by_ts.get(imp_close)
+            if imp_candle is None:
+                return
+            tick: Decimal
+            if ref_meta is not None and getattr(ref_meta, "tick_size", None):
+                tick = Decimal(str(ref_meta.tick_size)).normalize()
+            else:
+                px_ref = Decimal(str(imp_candle.close))
+                tick = Decimal("0.01") if px_ref >= Decimal("100") else Decimal("0.0001")
+            if tick <= 0:
+                return
+
+            imp_id = build_impulse_hypothesis_id(
+                root_opportunity_id=root_id,
+                impulse_open_ts=imp_open,
+                impulse_close_ts=imp_close,
+                direction=str(candidate.direction),
+                reference_exchange=ref_ex,
+            )
+            stream_key = MarketStreamKey(
+                exchange=ref_ex,
+                symbol=str(candidate.symbol).upper(),
+                market_type="PERP",
+                data_kind="BEST_QUOTE",
+                stream_generation=1,
+            )
+            now_ms = int(cur_sec) * 1000
+            cfg_hash = self._config_hash()
+
+            # E0: at impulse close (causal structural stop from impulse bar).
+            e0_key = (candidate.candidate_id, "E0", imp_close)
+            if e0_key not in self._tracked_anchor_keys:
+                self._tracked_anchor_keys.add(e0_key)
+                imp_low_t = price_to_ticks(Decimal(str(imp_candle.low)), tick)
+                imp_high_t = price_to_ticks(Decimal(str(imp_candle.high)), tick)
+                imp_close_t = price_to_ticks(Decimal(str(imp_candle.close)), tick)
+                e0_stop_t = compute_e0_stop_ticks(
+                    direction=str(candidate.direction),
+                    stop_model=StopModelVersion.E0_STRUCTURAL_IMPULSE_V1,
+                    impulse_low_ticks=imp_low_t,
+                    impulse_high_ticks=imp_high_t,
+                    entry_ticks=imp_close_t,
+                )
+                seq_id = self.opportunity_tracker.causal_store.reserve_decision_sequence_id(
+                    decision_ts_ms=now_ms,
+                    symbol=candidate.symbol,
+                )
+                e0_anchor = build_causal_entry_anchor(
+                    root_opportunity_id=root_id,
+                    impulse_hypothesis_id=imp_id,
+                    anchor_type="E0",
+                    direction=str(candidate.direction),
+                    anchor_market_ts_ms=imp_close * 1000,
+                    anchor_available_ts_ms=min(now_ms, imp_close * 1000 + 500),
+                    decision_ts_ms=now_ms,
+                    decision_sequence_id=seq_id,
+                    entry_eligible_ts_ms=now_ms,
+                    reference_price_ticks=imp_close_t,
+                    initial_stop_ticks=e0_stop_t,
+                    reference_exchange=ref_ex,
+                    tick_size=str(tick),
+                    config_hash=cfg_hash,
+                    stop_model_version=StopModelVersion.E0_STRUCTURAL_IMPULSE_V1.value,
+                    build_commit=self._build_commit,
+                    run_id=self._run_id,
+                )
+                self.opportunity_tracker.register_anchor_and_sample(
+                    anchor=e0_anchor,
+                    cohort=SamplingCohort.E0_IMPULSE,
+                    symbol=candidate.symbol,
+                    candidate_id=candidate.candidate_id,
+                    reference_entry_price=float(Decimal(imp_close_t) * tick),
+                    structural_stop_price=(
+                        float(Decimal(e0_stop_t) * tick) if e0_stop_t is not None else None
+                    ),
+                    trajectory_kind=TrajectoryKind.REFERENCE_TRAJECTORY,
+                    stream_key=stream_key,
+                    strategy_id="APC",
+                )
+
+            # E1: at first closed pullback candle (k=1).
+            pb1_ts = imp_close + 60
+            pb1_candle = by_ts.get(pb1_ts)
+            e1_key = (candidate.candidate_id, "E1", pb1_ts)
+            if (
+                pb1_candle is not None
+                and int(candidate.active_pullback_k or 0) >= 1
+                and e1_key not in self._tracked_anchor_keys
+            ):
+                self._tracked_anchor_keys.add(e1_key)
+                pb_low_t = price_to_ticks(Decimal(str(pb1_candle.low)), tick)
+                pb_high_t = price_to_ticks(Decimal(str(pb1_candle.high)), tick)
+                pb_close_t = price_to_ticks(Decimal(str(pb1_candle.close)), tick)
+                e1_stop_t = compute_e1_stop_ticks(
+                    direction=str(candidate.direction),
+                    first_valid_pullback_low_ticks=pb_low_t,
+                    first_valid_pullback_high_ticks=pb_high_t,
+                )
+                seq_id = self.opportunity_tracker.causal_store.reserve_decision_sequence_id(
+                    decision_ts_ms=now_ms,
+                    symbol=candidate.symbol,
+                )
+                e1_anchor = build_causal_entry_anchor(
+                    root_opportunity_id=root_id,
+                    impulse_hypothesis_id=imp_id,
+                    anchor_type="E1",
+                    direction=str(candidate.direction),
+                    anchor_market_ts_ms=pb1_ts * 1000,
+                    anchor_available_ts_ms=min(now_ms, pb1_ts * 1000 + 500),
+                    decision_ts_ms=now_ms,
+                    decision_sequence_id=seq_id,
+                    entry_eligible_ts_ms=now_ms,
+                    reference_price_ticks=pb_close_t,
+                    initial_stop_ticks=e1_stop_t,
+                    reference_exchange=ref_ex,
+                    tick_size=str(tick),
+                    config_hash=cfg_hash,
+                    stop_model_version=StopModelVersion.E1_FIRST_PULLBACK_V1.value,
+                    build_commit=self._build_commit,
+                    run_id=self._run_id,
+                )
+                self.opportunity_tracker.register_anchor_and_sample(
+                    anchor=e1_anchor,
+                    cohort=SamplingCohort.E1_PULLBACK,
+                    symbol=candidate.symbol,
+                    candidate_id=candidate.candidate_id,
+                    reference_entry_price=float(Decimal(pb_close_t) * tick),
+                    structural_stop_price=(
+                        float(Decimal(e1_stop_t) * tick) if e1_stop_t is not None else None
+                    ),
+                    trajectory_kind=TrajectoryKind.REFERENCE_TRAJECTORY,
+                    stream_key=stream_key,
+                    strategy_id="APC",
+                )
+
+            # E2: on SETUP_READY structural confirmation.
+            if outcome.state == CandidateState.SETUP_READY:
+                conf_ts = int(candidate.setup_confirmation_close_ts or cur_sec)
+                e2_key = (candidate.candidate_id, "E2", conf_ts)
+                if e2_key not in self._tracked_anchor_keys:
+                    self._tracked_anchor_keys.add(e2_key)
+                    conf_candle = by_ts.get(conf_ts) or raw_candles[-1]
+                    ref_entry_t = price_to_ticks(Decimal(str(conf_candle.close)), tick)
+                    e2_stop_t: Optional[int] = None
+                    sig_obj = getattr(baseline_result, "signal", None)
+                    if sig_obj is not None and getattr(sig_obj, "stop_loss", None):
+                        e2_stop_t = int(sig_obj.stop_loss)
+                    else:
+                        e2_stop_t = compute_e1_stop_ticks(
+                            direction=str(candidate.direction),
+                            first_valid_pullback_low_ticks=price_to_ticks(
+                                Decimal(str(conf_candle.low)), tick
+                            ),
+                            first_valid_pullback_high_ticks=price_to_ticks(
+                                Decimal(str(conf_candle.high)), tick
+                            ),
+                        )
+                    seq_id = self.opportunity_tracker.causal_store.reserve_decision_sequence_id(
+                        decision_ts_ms=now_ms,
+                        symbol=candidate.symbol,
+                    )
+                    e2_anchor = build_causal_entry_anchor(
+                        root_opportunity_id=root_id,
+                        impulse_hypothesis_id=imp_id,
+                        anchor_type="E2",
+                        direction=str(candidate.direction),
+                        anchor_market_ts_ms=conf_ts * 1000,
+                        anchor_available_ts_ms=min(now_ms, conf_ts * 1000 + 500),
+                        decision_ts_ms=now_ms,
+                        decision_sequence_id=seq_id,
+                        entry_eligible_ts_ms=now_ms,
+                        reference_price_ticks=ref_entry_t,
+                        initial_stop_ticks=e2_stop_t,
+                        reference_exchange=ref_ex,
+                        tick_size=str(tick),
+                        config_hash=cfg_hash,
+                        stop_model_version=StopModelVersion.E2_BASELINE_STRUCTURAL_V1.value,
+                        build_commit=self._build_commit,
+                        run_id=self._run_id,
+                    )
+                    self.opportunity_tracker.register_anchor_and_sample(
+                        anchor=e2_anchor,
+                        cohort=SamplingCohort.E2_STRUCTURAL,
+                        symbol=candidate.symbol,
+                        candidate_id=candidate.candidate_id,
+                        reference_entry_price=float(Decimal(ref_entry_t) * tick),
+                        structural_stop_price=(
+                            float(Decimal(e2_stop_t) * tick)
+                            if e2_stop_t is not None
+                            else None
+                        ),
+                        trajectory_kind=TrajectoryKind.REFERENCE_TRAJECTORY,
+                        stream_key=stream_key,
+                        strategy_id="APC",
+                    )
+        except Exception:
+            logger.debug("OpportunityTracker candle anchor hook skipped", exc_info=True)
+
     def _drain_ingest_notifications(self) -> list[dict[str, Any]]:
         with self._lock:
             pending = list(self._ingest_notifications)
@@ -3048,6 +3547,22 @@ class APCShadowRunner:
             frozen_snapshot=snap_for_report,
             precomputed_report=precomputed,
         )
+        if self._tracker_enabled():
+            try:
+                root_id = self._resolve_root_id_for_candidate(terminal)
+                if root_id:
+                    self.opportunity_tracker.update_root_baseline_outcome(
+                        root_id,
+                        baseline_outcome=state.value,
+                        baseline_reject_reason=str(
+                            final_reason if final_reason is not None else reason
+                        ),
+                        baseline_stage_reached=(
+                            "EXECUTION" if structural_signal else "STRUCTURAL"
+                        ),
+                    )
+            except Exception:
+                logger.debug("OpportunityTracker finalize update skipped", exc_info=True)
         if not notify:
             return []
         return [
@@ -3336,6 +3851,8 @@ class APCShadowRunner:
         cur_sec: int,
         entry: dict[str, Any],
         cur_ms: Optional[int] = None,
+        *,
+        fixed_time: bool = False,
     ) -> tuple[Optional[APCCandidateRecord], list[dict[str, Any]]]:
         locked_ref = candidate.locked_reference_exchange
         try:
@@ -3551,6 +4068,15 @@ class APCShadowRunner:
             if outcome.eligible_profiles
             else None
         )
+        if self._tracker_enabled():
+            self._track_candidate_anchors_on_candles(
+                candidate=updated_candidate,
+                outcome=outcome,
+                raw_candles=raw_candles,
+                ref_meta=ref_meta,
+                cur_sec=cur_sec,
+                baseline_result=baseline_result,
+            )
         if outcome.state in (
             CandidateState.REJECTED,
             CandidateState.EXPIRED,
@@ -3614,16 +4140,22 @@ class APCShadowRunner:
                     ),
                 )
                 return None, notes
+            exec_ms, exec_sec = self._refresh_clock(
+                int(cur_ms if cur_ms is not None else int(cur_sec) * 1000),
+                int(cur_sec),
+                fixed_time=fixed_time,
+            )
             return updated_candidate, self._execute_setup_attempt(
                 updated_candidate,
-                int(cur_ms if cur_ms is not None else int(cur_sec) * 1000),
-                cur_sec,
+                exec_ms,
+                exec_sec,
                 structural_result=baseline_result,
                 raw_candles=raw_candles,
                 ref_mid=ref_mid,
                 source=source,
                 ref_symbol=ref_symbol,
                 price_scale=price_scale,
+                fixed_time=fixed_time,
             )
         storage.upsert_candidate(updated_candidate)
         return updated_candidate, []
@@ -3633,6 +4165,8 @@ class APCShadowRunner:
         candidate: APCCandidateRecord,
         cur_sec: int,
         cur_ms: Optional[int] = None,
+        *,
+        fixed_time: bool = False,
     ) -> list[dict[str, Any]]:
         entry = self._entry_from_candidate(candidate)
         if self.is_paused():
@@ -3668,7 +4202,7 @@ class APCShadowRunner:
                 ),
             )
         _cand, notes = self._advance_candidate_fetch(
-            candidate, cur_sec, entry, cur_ms=cur_ms
+            candidate, cur_sec, entry, cur_ms=cur_ms, fixed_time=fixed_time
         )
         return notes
 
@@ -3689,6 +4223,9 @@ class APCShadowRunner:
         ref_symbol: Optional[str],
         price_scale: Decimal,
         basis_threshold: Decimal,
+        request_sent_ts_ms: Optional[int] = None,
+        response_received_ts_ms: Optional[int] = None,
+        max_exec_age_ms: Optional[int] = None,
     ) -> SynchronizedQuoteResult:
         tick = meta.tick_size
         bid_raw = quote.bid_raw if quote.bid_raw is not None else Decimal(int(quote.bid)) * tick
@@ -3699,16 +4236,46 @@ class APCShadowRunner:
             if quote.spread_pct_raw is not None
             else ((ask_raw - bid_raw) / mid_raw * Decimal("100")) if mid_raw > 0 else Decimal("0")
         )
-        event_ts_ms = (
-            int(quote.exchange_ts_ms)
+        req_sent = int(
+            quote.request_sent_ts_ms
+            if quote.request_sent_ts_ms is not None
+            else (request_sent_ts_ms if request_sent_ts_ms is not None else cur_ms)
+        )
+        resp_recv = int(
+            quote.response_received_ts_ms
+            if quote.response_received_ts_ms is not None
+            else (response_received_ts_ms if response_received_ts_ms is not None else cur_ms)
+        )
+        eval_ms = max(int(cur_ms), resp_recv)
+        ts_source = quote.timestamp_source or (
+            TS_SOURCE_EXCHANGE_EVENT
             if quote.exchange_ts_ms is not None
-            else int(quote.ts) * 1000
+            else TS_SOURCE_LOCAL_RECEIVE
         )
-        age_ms = (
-            int(quote.quote_age_ms)
-            if quote.quote_age_ms is not None
-            else max(0, int(cur_ms) - event_ts_ms)
+        ts_reliability = quote.timestamp_reliability or (
+            TS_RELIABLE
+            if quote.exchange_ts_ms is not None or quote.timestamp_source is None
+            else TS_UNKNOWN
         )
+        if quote.exchange_ts_ms is not None:
+            event_ts_ms: Optional[int] = int(quote.exchange_ts_ms)
+            raw_age = eval_ms - event_ts_ms
+            future_invalid = raw_age < -2000
+            age_ms = 0 if raw_age < 0 else raw_age
+            clock_offset_ms: Optional[int] = raw_age
+        elif quote.timestamp_source == TS_SOURCE_LOCAL_RECEIVE:
+            event_ts_ms = None
+            future_invalid = False
+            age_ms = max(0, eval_ms - req_sent)
+            clock_offset_ms = None
+        else:
+            event_ts_ms = int(quote.ts) * 1000
+            raw_age = eval_ms - event_ts_ms
+            future_invalid = raw_age < -2000
+            age_ms = 0 if raw_age < 0 else raw_age
+            clock_offset_ms = raw_age
+        if quote.quote_age_ms is not None:
+            age_ms = max(age_ms, int(quote.quote_age_ms))
         snap = VenueQuoteSnapshot(
             venue=venue,
             symbol=meta.symbol,
@@ -3721,22 +4288,42 @@ class APCShadowRunner:
             ask_ticks=int(quote.ask),
             spread_ticks=int(quote.ask) - int(quote.bid),
             exchange_event_ts_ms=event_ts_ms,
-            request_sent_ts_ms=int(cur_ms),
-            response_received_ts_ms=int(cur_ms),
-            network_rtt_ms=0,
+            request_sent_ts_ms=req_sent,
+            response_received_ts_ms=resp_recv,
+            network_rtt_ms=max(0, resp_recv - req_sent),
             quote_age_ms=age_ms,
-            clock_offset_ms=None,
-            timestamp_source=TS_SOURCE_LOCAL_RECEIVE,
-            timestamp_reliability=TS_RELIABLE,
+            clock_offset_ms=clock_offset_ms,
+            timestamp_source=ts_source,
+            timestamp_reliability=ts_reliability,
         )
         signed_basis: Optional[Decimal] = None
         abs_basis: Optional[Decimal] = None
         if ref_mid is not None and ref_mid > 0:
             signed_basis = (mid_raw - ref_mid) / ref_mid * Decimal("100")
             abs_basis = abs(signed_basis)
+        status = SYNC_OK
+        reject_reason: Optional[str] = None
+        if future_invalid:
+            status = REJECT_INVALID_EXECUTION_QUOTE
+            reject_reason = REJECT_INVALID_EXECUTION_QUOTE
+        elif (
+            bool(self.config.require_reliable_quote_timestamps)
+            and ts_reliability == TS_UNKNOWN
+        ):
+            status = REJECT_STALE_EXECUTION_QUOTE
+            reject_reason = REJECT_STALE_EXECUTION_QUOTE
+        else:
+            age_limit_ms = (
+                int(max_exec_age_ms)
+                if max_exec_age_ms is not None
+                else int(self.config.max_execution_quote_age_ms)
+            )
+            if age_ms > age_limit_ms:
+                status = REJECT_STALE_EXECUTION_QUOTE
+                reject_reason = REJECT_STALE_EXECUTION_QUOTE
         return SynchronizedQuoteResult(
-            status=SYNC_OK,
-            reject_reason=None,
+            status=status,
+            reject_reason=reject_reason,
             reference_exchange=source if source and source != venue else None,
             reference_symbol=ref_symbol,
             execution_exchange=venue,
@@ -3765,7 +4352,8 @@ class APCShadowRunner:
         ref_symbol: Optional[str],
         price_scale: Decimal,
         ref_mid: Optional[Decimal],
-    ) -> tuple[dict[str, Any], dict[str, ContractMeta]]:
+        fixed_time: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, ContractMeta], int, int]:
         symbol = candidate.symbol
         venues = self._available_execution_venues(symbol, cur_sec)
         metas = {
@@ -3780,6 +4368,12 @@ class APCShadowRunner:
         reference_exchange = (
             source if source and source != "bingx" and source != "bitunix" and source != "weex" else None
         )
+        # In live wall-clock mode, never pin provider now_ms to pre-I/O step_started.
+        provider_now_ms: Optional[int] = (
+            int(cur_ms)
+            if (fixed_time or self._clock_ms_fn is not None or self._clock_fn is not None)
+            else None
+        )
         if callable(multi) and venues:
             try:
                 result_map = _call_with_supported_kwargs(
@@ -3788,7 +4382,7 @@ class APCShadowRunner:
                     venues=venues,
                     reference_exchange=reference_exchange,
                     reference_symbol=ref_symbol,
-                    now_ms=int(cur_ms),
+                    now_ms=provider_now_ms,
                     max_ref_age_ms=int(self.config.max_reference_quote_age_ms),
                     max_exec_age_ms=int(self.config.max_execution_quote_age_ms),
                     max_skew_ms=int(self.config.max_quote_skew_ms),
@@ -3813,6 +4407,7 @@ class APCShadowRunner:
                 continue
             if callable(sync_single):
                 sync_kwargs: dict[str, Any] = {
+                    "now_ms": provider_now_ms,
                     "max_ref_age_ms": int(self.config.max_reference_quote_age_ms),
                     "max_exec_age_ms": int(self.config.max_execution_quote_age_ms),
                     "max_skew_ms": int(self.config.max_quote_skew_ms),
@@ -3865,9 +4460,18 @@ class APCShadowRunner:
                         "EXCHANGE_HTTP_ERROR", str(exc)
                     )
                 continue
+            req_sent_ms, req_sent_sec = self._refresh_clock(
+                cur_ms, cur_sec, fixed_time=fixed_time
+            )
             try:
                 quote = self.market_data.fetch_best_quote(
-                    venue, symbol, now_ts=int(cur_sec)
+                    venue,
+                    symbol,
+                    now_ts=(
+                        int(req_sent_sec)
+                        if (fixed_time or self._clock_ms_fn is not None or self._clock_fn is not None)
+                        else None
+                    ),
                 )
             except MarketDataError as exc:
                 quotes[venue] = exc
@@ -3875,19 +4479,42 @@ class APCShadowRunner:
             except Exception as exc:
                 quotes[venue] = MarketDataError("EXCHANGE_HTTP_ERROR", str(exc))
                 continue
+            resp_ms, resp_sec = self._refresh_clock(
+                req_sent_ms, req_sent_sec, fixed_time=fixed_time
+            )
             quotes[venue] = self._build_synthetic_sync_result(
                 venue,
                 meta,
                 quote,
-                cur_sec=cur_sec,
-                cur_ms=cur_ms,
+                cur_sec=resp_sec,
+                cur_ms=resp_ms,
                 ref_mid=ref_mid,
                 source=source,
                 ref_symbol=ref_symbol,
                 price_scale=price_scale,
                 basis_threshold=threshold,
+                request_sent_ts_ms=req_sent_ms,
+                response_received_ts_ms=resp_ms,
+                max_exec_age_ms=int(self.config.max_execution_quote_age_ms),
             )
-        return quotes, metas
+        post_ms, post_sec = self._refresh_clock(cur_ms, cur_sec, fixed_time=fixed_time)
+        # Re-evaluate all fetched SynchronizedQuoteResult objects at the single
+        # common post-I/O clock so fast venues reflect time spent waiting for slow venues.
+        if not fixed_time:
+            for venue_key, item in list(quotes.items()):
+                if isinstance(item, SynchronizedQuoteResult) and item.exec_quote is not None:
+                    quotes[venue_key] = reevaluate_synchronized_quote_at(
+                        item,
+                        eval_now_ms=post_ms,
+                        max_ref_age_ms=int(self.config.max_reference_quote_age_ms),
+                        max_exec_age_ms=int(self.config.max_execution_quote_age_ms),
+                        max_skew_ms=int(self.config.max_quote_skew_ms),
+                        basis_threshold_pct=threshold,
+                        require_reliable_timestamps=bool(
+                            self.config.require_reliable_quote_timestamps
+                        ),
+                    )
+        return quotes, metas, post_ms, post_sec
 
     def _evaluate_venues(
         self,
@@ -4224,8 +4851,14 @@ class APCShadowRunner:
         be_stop_price = float(ticks_to_price(signal.be_stop, tick))
         be_trigger_price = float(ticks_to_price(signal.be_trigger, tick))
         sl_stage1_price = float(ticks_to_price(signal.sl_stage1, tick))
-        quantity = float(winner.qty)
-        notional_usd = float(winner.qty * winner.entry_price)
+        mult_dec = (
+            meta.contract_multiplier
+            if meta is not None and meta.contract_multiplier > 0
+            else Decimal("1")
+        )
+        base_qty_dec = winner.qty * mult_dec
+        quantity = float(base_qty_dec)
+        notional_usd = float(base_qty_dec * winner.entry_price)
         initial_risk_usd = float(winner.initial_risk_usd or 0.0)
         payload = {
             "kind": "signal_opened",
@@ -4268,6 +4901,8 @@ class APCShadowRunner:
             "lot_split_degraded": bool(plan.lot_split_degraded),
             "lot_step_distortion": bool(plan.lot_step_distortion),
             "quantity": quantity,
+            "contracts_qty": float(winner.qty),
+            "contract_multiplier": float(mult_dec),
             "notional_usd": notional_usd,
             "risk_usd": float(
                 self.config.paper_equity_usd * float(plan.risk_pct) / 100.0
@@ -4313,7 +4948,9 @@ class APCShadowRunner:
         source: Optional[str] = None,
         ref_symbol: Optional[str] = None,
         price_scale: Optional[Decimal] = None,
+        fixed_time: bool = False,
     ) -> list[dict[str, Any]]:
+        cur_ms, cur_sec = self._refresh_clock(cur_ms, cur_sec, fixed_time=fixed_time)
         lc_cfg = self._lifecycle_cfg()
         entry = self._entry_from_candidate(candidate)
         c_close = candidate.setup_confirmation_close_ts
@@ -4343,6 +4980,23 @@ class APCShadowRunner:
                 meta=last_ctx.get("meta"),
                 sync_result=last_ctx.get("sync_result"),
                 primary_engine_reason="SIGNAL",
+                structural_signal=True,
+                executable_signal=False,
+                execution_attempt_no=candidate.execution_attempts,
+                extra_fields=self._candidate_version_fields(
+                    candidate,
+                    structural_signal=True,
+                    executable_signal=False,
+                    execution_attempt_no=candidate.execution_attempts,
+                ),
+            )
+        if self.is_paused():
+            return self._finalize_candidate(
+                candidate,
+                "APC_PAUSED",
+                cur_sec=cur_sec,
+                entry=entry,
+                metrics=structural_result.metrics if structural_result is not None else None,
                 structural_signal=True,
                 executable_signal=False,
                 execution_attempt_no=candidate.execution_attempts,
@@ -4597,7 +5251,7 @@ class APCShadowRunner:
                     execution_attempt_no=attempt_no,
                 ),
             )
-        quotes, metas = self._fetch_venue_quotes_and_metas(
+        quotes, metas, cur_ms, cur_sec = self._fetch_venue_quotes_and_metas(
             candidate,
             entry,
             cur_sec,
@@ -4606,7 +5260,29 @@ class APCShadowRunner:
             ref_symbol=ref_symbol,
             price_scale=price_scale,
             ref_mid=ref_mid,
+            fixed_time=fixed_time,
         )
+        # Re-check confirmation TTL AFTER network I/O (RULE 08 / Gate 3A).
+        if c_close is not None and cur_ms > (int(c_close) + entry_ttl) * 1000:
+            return self._finalize_candidate(
+                candidate,
+                "SIGNAL_EXPIRED",
+                state=CandidateState.SIGNAL_EXPIRED,
+                final_reason="SIGNAL_EXPIRED",
+                cur_sec=cur_sec,
+                entry=entry,
+                metrics=structural_result.metrics if structural_result is not None else None,
+                primary_engine_reason="SIGNAL_EXPIRED",
+                structural_signal=True,
+                executable_signal=False,
+                execution_attempt_no=attempt_no,
+                extra_fields=self._candidate_version_fields(
+                    candidate,
+                    structural_signal=True,
+                    executable_signal=False,
+                    execution_attempt_no=attempt_no,
+                ),
+            )
         extra_features = self._context_extra_features(entry, cur_sec)
         vcs = self._evaluate_venues(
             candidate,
@@ -4617,6 +5293,56 @@ class APCShadowRunner:
             cur_sec=cur_sec,
             extra_features=extra_features,
         )
+        # Re-read clock after HTF wall / venue evaluation and revalidate quote
+        # freshness and confirmation TTL before selecting a winner.
+        cur_ms, cur_sec = self._refresh_clock(cur_ms, cur_sec, fixed_time=fixed_time)
+        if not fixed_time:
+            threshold_dec = Decimal(str(self.config.max_venue_desync_pct))
+            revalidated_vcs: list[VenueExecutionCandidate] = []
+            for vc in vcs:
+                if vc.eligible and isinstance(vc.sync_quote, SynchronizedQuoteResult) and vc.sync_quote.exec_quote is not None:
+                    reaged = reevaluate_synchronized_quote_at(
+                        vc.sync_quote,
+                        eval_now_ms=cur_ms,
+                        max_ref_age_ms=int(self.config.max_reference_quote_age_ms),
+                        max_exec_age_ms=int(self.config.max_execution_quote_age_ms),
+                        max_skew_ms=int(self.config.max_quote_skew_ms),
+                        basis_threshold_pct=threshold_dec,
+                        require_reliable_timestamps=bool(
+                            self.config.require_reliable_quote_timestamps
+                        ),
+                    )
+                    if reaged.status != SYNC_OK:
+                        vc = replace(
+                            vc,
+                            eligible=False,
+                            reject_reason=reaged.reject_reason or REJECT_STALE_EXECUTION_QUOTE,
+                            sync_quote=reaged,
+                        )
+                    else:
+                        vc = replace(vc, sync_quote=reaged)
+                revalidated_vcs.append(vc)
+            vcs = revalidated_vcs
+        if c_close is not None and cur_ms > (int(c_close) + entry_ttl) * 1000:
+            return self._finalize_candidate(
+                candidate,
+                "SIGNAL_EXPIRED",
+                state=CandidateState.SIGNAL_EXPIRED,
+                final_reason="SIGNAL_EXPIRED",
+                cur_sec=cur_sec,
+                entry=entry,
+                metrics=structural_result.metrics if structural_result is not None else None,
+                primary_engine_reason="SIGNAL_EXPIRED",
+                structural_signal=True,
+                executable_signal=False,
+                execution_attempt_no=attempt_no,
+                extra_fields=self._candidate_version_fields(
+                    candidate,
+                    structural_signal=True,
+                    executable_signal=False,
+                    execution_attempt_no=attempt_no,
+                ),
+            )
         # Market context checks using the freshest venue evaluation metrics.
         preferred_first = next(
             (
@@ -4806,6 +5532,9 @@ class APCShadowRunner:
                 snapshot_id=snapshot_id,
                 cur_sec=cur_sec,
                 cur_ms=cur_ms,
+                fixed_time=fixed_time,
+                c_close=c_close,
+                all_vcs=vcs,
             )
         should_retry, next_retry_ms, reason = classify_execution_retry(
             vcs,
@@ -4903,7 +5632,192 @@ class APCShadowRunner:
         snapshot_id: str,
         cur_sec: int,
         cur_ms: int,
+        fixed_time: bool = False,
+        c_close: Optional[int] = None,
+        all_vcs: Optional[list[VenueExecutionCandidate]] = None,
     ) -> list[dict[str, Any]]:
+        # Re-read wall/fake clock right before final commit and re-verify
+        # confirmation TTL, quote freshness, and risk limits (RULE 08 / RULE 13).
+        cur_ms, cur_sec = self._refresh_clock(cur_ms, cur_sec, fixed_time=fixed_time)
+        entry_ttl = int(self.config.engine_config.entry_ttl_sec)
+        if c_close is not None and cur_ms > (int(c_close) + entry_ttl) * 1000:
+            return self._finalize_candidate(
+                candidate,
+                "SIGNAL_EXPIRED",
+                state=CandidateState.SIGNAL_EXPIRED,
+                final_reason="SIGNAL_EXPIRED",
+                cur_sec=cur_sec,
+                entry=entry,
+                metrics=winner.metrics,
+                signal=winner.signal,
+                meta=winner.meta,
+                sync_result=winner.sync_quote,
+                primary_engine_reason="SIGNAL_EXPIRED",
+                structural_signal=True,
+                executable_signal=False,
+                snapshot_id=snapshot_id,
+                execution_attempt_no=attempt_no,
+                extra_fields=self._candidate_version_fields(
+                    candidate,
+                    structural_signal=True,
+                    executable_signal=False,
+                    execution_attempt_no=attempt_no,
+                    snapshot_id=snapshot_id,
+                ),
+            )
+        if not fixed_time and isinstance(winner.sync_quote, SynchronizedQuoteResult) and winner.sync_quote.exec_quote is not None:
+            reaged_winner = reevaluate_synchronized_quote_at(
+                winner.sync_quote,
+                eval_now_ms=cur_ms,
+                max_ref_age_ms=int(self.config.max_reference_quote_age_ms),
+                max_exec_age_ms=int(self.config.max_execution_quote_age_ms),
+                max_skew_ms=int(self.config.max_quote_skew_ms),
+                basis_threshold_pct=Decimal(str(self.config.max_venue_desync_pct)),
+                require_reliable_timestamps=bool(
+                    self.config.require_reliable_quote_timestamps
+                ),
+            )
+            if reaged_winner.status != SYNC_OK:
+                stale_reason = reaged_winner.reject_reason or REJECT_STALE_EXECUTION_QUOTE
+                reselected: Optional[VenueExecutionCandidate] = None
+                if all_vcs:
+                    remaining_vcs = []
+                    for vc in all_vcs:
+                        if vc.venue == winner.venue:
+                            remaining_vcs.append(
+                                replace(vc, eligible=False, reject_reason=stale_reason, sync_quote=reaged_winner)
+                            )
+                        elif vc.eligible and isinstance(vc.sync_quote, SynchronizedQuoteResult) and vc.sync_quote.exec_quote is not None:
+                            r_vc = reevaluate_synchronized_quote_at(
+                                vc.sync_quote,
+                                eval_now_ms=cur_ms,
+                                max_ref_age_ms=int(self.config.max_reference_quote_age_ms),
+                                max_exec_age_ms=int(self.config.max_execution_quote_age_ms),
+                                max_skew_ms=int(self.config.max_quote_skew_ms),
+                                basis_threshold_pct=Decimal(str(self.config.max_venue_desync_pct)),
+                                require_reliable_timestamps=bool(
+                                    self.config.require_reliable_quote_timestamps
+                                ),
+                            )
+                            if r_vc.status == SYNC_OK:
+                                remaining_vcs.append(replace(vc, sync_quote=r_vc))
+                            else:
+                                remaining_vcs.append(
+                                    replace(vc, eligible=False, reject_reason=r_vc.reject_reason or REJECT_STALE_EXECUTION_QUOTE, sync_quote=r_vc)
+                                )
+                        else:
+                            remaining_vcs.append(vc)
+                    reselected = select_best_execution_venue(
+                        remaining_vcs,
+                        preferred_order=self.config.preferred_exchanges,
+                        preferred_venue_hint=self._preferred_hint_for(candidate),
+                    )
+                if reselected is not None:
+                    winner = reselected
+                else:
+                    lc_cfg = self._lifecycle_cfg()
+                    stale_vc = replace(winner, eligible=False, reject_reason=stale_reason, sync_quote=reaged_winner)
+                    should_retry, next_retry_ms, retry_reason = classify_execution_retry(
+                        [stale_vc],
+                        attempt_no=attempt_no,
+                        now_ms=int(cur_ms),
+                        confirmation_close_ts=int(c_close or cur_sec),
+                        lifecycle_cfg=lc_cfg,
+                    )
+                    if should_retry and next_retry_ms is not None:
+                        updated = replace(
+                            candidate,
+                            state=CandidateState.EXECUTION_PENDING.value,
+                            execution_attempts=attempt_no,
+                            next_execution_retry_ts_ms=int(next_retry_ms),
+                            last_reject_reason=str(retry_reason),
+                            updated_ts=int(cur_sec),
+                        )
+                        storage.upsert_candidate(updated)
+                        return []
+                    return self._finalize_candidate(
+                        candidate,
+                        str(retry_reason),
+                        cur_sec=cur_sec,
+                        entry=entry,
+                        metrics=winner.metrics,
+                        signal=winner.signal,
+                        meta=winner.meta,
+                        sync_result=reaged_winner,
+                        primary_engine_reason="SIGNAL",
+                        structural_signal=True,
+                        executable_signal=False,
+                        snapshot_id=snapshot_id,
+                        execution_attempt_no=attempt_no,
+                        extra_fields=self._candidate_version_fields(
+                            candidate,
+                            structural_signal=True,
+                            executable_signal=False,
+                            execution_attempt_no=attempt_no,
+                            snapshot_id=snapshot_id,
+                        ),
+                    )
+        # Ensure accepted_entry_ms >= max(available_ts_ms of used data) and <= deadline.
+        max_avail_ms = int(cur_ms)
+        if isinstance(winner.sync_quote, SynchronizedQuoteResult):
+            for snap in (winner.sync_quote.exec_quote, winner.sync_quote.ref_quote):
+                if snap is not None and snap.response_received_ts_ms:
+                    # Only enforce when snap is in the same epoch as cur_ms.
+                    if abs(int(snap.response_received_ts_ms) - int(cur_ms)) <= 86_400_000:
+                        max_avail_ms = max(max_avail_ms, int(snap.response_received_ts_ms))
+        accepted_entry_ms = max(int(cur_ms), max_avail_ms)
+        if c_close is not None and accepted_entry_ms > (int(c_close) + entry_ttl) * 1000:
+            return self._finalize_candidate(
+                candidate,
+                "SIGNAL_EXPIRED",
+                state=CandidateState.SIGNAL_EXPIRED,
+                final_reason="SIGNAL_EXPIRED",
+                cur_sec=accepted_entry_ms // 1000,
+                entry=entry,
+                metrics=winner.metrics,
+                signal=winner.signal,
+                meta=winner.meta,
+                sync_result=winner.sync_quote,
+                primary_engine_reason="SIGNAL_EXPIRED",
+                structural_signal=True,
+                executable_signal=False,
+                snapshot_id=snapshot_id,
+                execution_attempt_no=attempt_no,
+                extra_fields=self._candidate_version_fields(
+                    candidate,
+                    structural_signal=True,
+                    executable_signal=False,
+                    execution_attempt_no=attempt_no,
+                    snapshot_id=snapshot_id,
+                ),
+            )
+        cur_ms = accepted_entry_ms
+        cur_sec = accepted_entry_ms // 1000
+        # Re-check portfolio / daily / pause risk at exact commit time (handles midnight UTC rollover).
+        commit_risk_reason = self._risk_rejection_reason(entry, cur_sec)
+        if commit_risk_reason is not None:
+            return self._finalize_candidate(
+                candidate,
+                commit_risk_reason,
+                cur_sec=cur_sec,
+                entry=entry,
+                metrics=winner.metrics,
+                signal=winner.signal,
+                meta=winner.meta,
+                sync_result=winner.sync_quote,
+                primary_engine_reason=self._execution_primary_reason(winner, commit_risk_reason),
+                structural_signal=True,
+                executable_signal=False,
+                snapshot_id=snapshot_id,
+                execution_attempt_no=attempt_no,
+                extra_fields=self._candidate_version_fields(
+                    candidate,
+                    structural_signal=True,
+                    executable_signal=False,
+                    execution_attempt_no=attempt_no,
+                    snapshot_id=snapshot_id,
+                ),
+            )
         signal = winner.signal
         plan = winner.plan
         meta = winner.meta
@@ -4940,7 +5854,15 @@ class APCShadowRunner:
         qty_step_dec = Decimal(str(meta.qty_step))
         if qty_step_dec <= 0:
             qty_step_dec = Decimal("0.0001")
-        quantity = float(winner.qty)
+        mult_dec = (
+            meta.contract_multiplier
+            if meta.contract_multiplier is not None and meta.contract_multiplier > 0
+            else Decimal("1")
+        )
+        base_qty_step_dec = qty_step_dec * mult_dec
+        base_qty_dec = winner.qty * mult_dec
+        quantity = float(base_qty_dec)
+        notional_usd_val = float(base_qty_dec * entry_price_dec)
         initial_risk_usd = float(winner.initial_risk_usd or plan.actual_risk_usd or 0.0)
         if total_steps > 0 and plan.lot_split_degraded:
             tp1_fraction = tp1_steps / total_steps
@@ -4959,6 +5881,19 @@ class APCShadowRunner:
         entry["confirmation_close_ts"] = candidate.setup_confirmation_close_ts
         day_start_ts = (int(cur_sec) // 86400) * 86400
         config_hash = self._config_hash()
+        contract_spec_payload = json.dumps(
+            {
+                "contract_multiplier": str(mult_dec),
+                "tick_size": str(tick),
+                "qty_step": str(qty_step_dec),
+                "qty_unit": "CONTRACT" if mult_dec != Decimal("1") else "BASE",
+                "base_units_per_qty": str(mult_dec),
+                "contract_type": "LINEAR_USDT",
+                "price_scale": str(entry.get("price_scale") or "1"),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
         try:
             res = storage.open_virtual_trade_atomic(
                 signal_id=signal_id,
@@ -4977,7 +5912,7 @@ class APCShadowRunner:
                 stop_loss=float(stop_price_dec),
                 take_profit=float(tp2_price_dec),
                 quantity=quantity,
-                notional_usd=float(winner.qty * winner.entry_price),
+                notional_usd=notional_usd_val,
                 fee_bps_per_side=self.config.engine_config.taker_fee_bps,
                 initial_risk_usd=initial_risk_usd,
                 strategy_version=APC_VERSION,
@@ -4992,7 +5927,7 @@ class APCShadowRunner:
                 sl_stage1=int(signal.sl_stage1),
                 be_trigger=int(signal.be_trigger),
                 tp2=tp2_ticks,
-                qty_step=float(qty_step_dec),
+                qty_step=float(base_qty_step_dec),
                 tp1_steps=tp1_steps,
                 tp2_steps=tp2_steps,
                 runner_steps=runner_steps,
@@ -5010,6 +5945,7 @@ class APCShadowRunner:
                 impulse_close_ts=impulse_close_ts,
                 confirmation_close_ts=candidate.setup_confirmation_close_ts,
                 config_hash=config_hash,
+                build_commit=self._build_commit,
                 max_open_positions=self.config.effective_max_open_positions(),
                 max_positions_per_asset=int(self.config.max_positions_per_asset),
                 day_start_ts=day_start_ts,
@@ -5022,6 +5958,7 @@ class APCShadowRunner:
                 stop_slip_bps=self.config.engine_config.stop_slip_bps,
                 taker_fee_bps=self.config.engine_config.taker_fee_bps,
                 entry_notified=0,
+                contract_spec_json=contract_spec_payload,
             )
         except sqlite3.Error as exc:
             self._record_db_error(exc, cur_sec)
@@ -5068,6 +6005,88 @@ class APCShadowRunner:
                 ),
             )
         trade_id = int(res["trade_id"])
+        if self._tracker_enabled():
+            try:
+                root_id = self._resolve_root_id_for_candidate(candidate)
+                if root_id:
+                    self.opportunity_tracker.update_root_baseline_outcome(
+                        root_id,
+                        baseline_outcome="POSITION_OPENED",
+                        baseline_reject_reason=None,
+                        baseline_stage_reached="POSITION_OPENED",
+                    )
+                    imp_close = int(
+                        impulse_close_ts
+                        or candidate.impulse_close_ts
+                        or cur_sec
+                    )
+                    imp_id = build_impulse_hypothesis_id(
+                        root_opportunity_id=root_id,
+                        impulse_open_ts=int(candidate.impulse_open_ts or (imp_close - 60)),
+                        impulse_close_ts=imp_close,
+                        direction=str(signal.side),
+                        reference_exchange=candidate.locked_reference_exchange,
+                    )
+                    seq_id = self.opportunity_tracker.causal_store.reserve_decision_sequence_id(
+                        decision_ts_ms=int(cur_ms),
+                        symbol=candidate.symbol,
+                    )
+                    open_anchor = build_causal_entry_anchor(
+                        root_opportunity_id=root_id,
+                        impulse_hypothesis_id=imp_id,
+                        anchor_type="E2",
+                        direction=str(signal.side),
+                        anchor_market_ts_ms=int(
+                            candidate.setup_confirmation_close_ts or cur_sec
+                        )
+                        * 1000,
+                        anchor_available_ts_ms=int(cur_ms),
+                        decision_ts_ms=int(cur_ms),
+                        decision_sequence_id=seq_id,
+                        entry_eligible_ts_ms=int(cur_ms),
+                        reference_price_ticks=int(signal.entry),
+                        executable_quote_ticks=int(signal.entry),
+                        entry_quote_available_ts_ms=int(cur_ms),
+                        simulated_fill_ts_ms=int(cur_ms),
+                        initial_stop_ticks=int(signal.stop_loss),
+                        initial_risk_usd=float(initial_risk_usd),
+                        reference_exchange=candidate.locked_reference_exchange,
+                        execution_exchange=winner.venue,
+                        tick_size=str(tick),
+                        config_hash=config_hash,
+                        stop_model_version=StopModelVersion.E2_BASELINE_STRUCTURAL_V1.value,
+                        build_commit=self._build_commit,
+                        run_id=self._run_id,
+                        metadata={"trade_id": trade_id, "signal_id": signal_id},
+                    )
+                    self.opportunity_tracker.register_anchor_and_sample(
+                        anchor=open_anchor,
+                        cohort=SamplingCohort.BASELINE_OPENED,
+                        symbol=candidate.symbol,
+                        candidate_id=candidate.candidate_id,
+                        reference_entry_price=float(entry_price_dec),
+                        executable_entry_price=float(entry_price_dec),
+                        structural_stop_price=float(stop_price_dec),
+                        trajectory_kind=TrajectoryKind.EXECUTION_TRAJECTORY,
+                        stream_key=MarketStreamKey(
+                            exchange=winner.venue,
+                            symbol=candidate.symbol,
+                            market_type="PERP",
+                            data_kind="BEST_QUOTE",
+                            stream_generation=1,
+                        ),
+                        strategy_id="APC",
+                    )
+            except Exception:
+                logger.debug("OpportunityTracker trade-open hook skipped", exc_info=True)
+        self._register_trade_monitor(
+            trade_id,
+            signal_id=signal_id,
+            exchange=winner.venue,
+            symbol=candidate.symbol,
+            entry_ts_ms=int(cur_ms),
+            restarted=False,
+        )
         allocated_steps = tp1_steps + tp2_steps + runner_steps
         try:
             validate_trade_accounting(
@@ -5156,6 +6175,10 @@ class APCShadowRunner:
             signal_id=signal_id,
             tp1_fraction=tp1_fraction,
         )
+        payload["accepted_entry_ms"] = int(cur_ms)
+        payload["decision_ts_ms"] = int(cur_ms)
+        payload["build_commit"] = self._build_commit
+        payload["run_id"] = self._run_id
         self._emit(self._on_signal_opened, payload)
         return [payload]
 
@@ -5165,8 +6188,9 @@ class APCShadowRunner:
         *,
         now_ms: Optional[int] = None,
     ) -> list[dict[str, Any]]:
+        fixed_time = now_ts is not None or now_ms is not None
         cur_ms, cur_sec = self._resolve_now(now_ts, now_ms)
-        loop_started = time.monotonic()
+        loop_started = self._monotonic()
         self._maybe_recover(cur_sec)
         self._update_btc_shock(cur_sec)
         notifications: list[dict[str, Any]] = []
@@ -5210,24 +6234,32 @@ class APCShadowRunner:
         )
         limit = max(1, int(self.config.max_candidates_per_step))
         processed = 0
-        started = time.monotonic()
+        started = self._monotonic()
         opened_count = len(storage.get_open_virtual_trades())
         for candidate in queue_hot + queue_plan:
             if processed >= limit:
                 break
+            cand_ms, cand_sec = self._refresh_clock(
+                cur_ms, cur_sec, fixed_time=fixed_time
+            )
             if (
                 opened_count > 0
-                and (time.monotonic() - started)
+                and (self._monotonic() - started)
                 >= float(self.config.position_poll_sla_sec)
             ):
                 try:
                     notifications.extend(
-                        self.poll_open_trades(now_ts=int(cur_sec))
+                        self.poll_open_trades(
+                            now_ts=(int(cand_sec) if fixed_time else None)
+                        )
                     )
                 except sqlite3.Error as exc:
-                    self._record_db_error(exc, cur_sec)
-                started = time.monotonic()
-            self._eval_started_monotonic = time.monotonic()
+                    self._record_db_error(exc, cand_sec)
+                started = self._monotonic()
+                cand_ms, cand_sec = self._refresh_clock(
+                    cur_ms, cur_sec, fixed_time=fixed_time
+                )
+            self._eval_started_monotonic = self._monotonic()
             try:
                 if str(candidate.state) in (
                     CandidateState.EXECUTION_PENDING.value,
@@ -5235,21 +6267,28 @@ class APCShadowRunner:
                 ):
                     notifications.extend(
                         self._execute_setup_attempt(
-                            candidate, int(cur_ms), int(cur_sec)
+                            candidate,
+                            int(cand_ms),
+                            int(cand_sec),
+                            fixed_time=fixed_time,
                         )
                     )
                 else:
                     notifications.extend(
                         self._process_candidate(
-                            candidate, int(cur_sec), cur_ms=int(cur_ms)
+                            candidate,
+                            int(cand_sec),
+                            cur_ms=int(cand_ms),
+                            fixed_time=fixed_time,
                         )
                     )
             except sqlite3.Error as exc:
-                self._record_db_error(exc, cur_sec)
+                self._record_db_error(exc, cand_sec)
                 logger.exception("APC step database failure")
             processed += 1
             opened_count = len(storage.get_open_virtual_trades())
-        self._record_step_latency(cur_sec, loop_started)
+        end_ms, end_sec = self._refresh_clock(cur_ms, cur_sec, fixed_time=fixed_time)
+        self._record_step_latency(end_sec, loop_started)
         return notifications
 
     # ------------------------------------------------------------------
@@ -5365,8 +6404,153 @@ class APCShadowRunner:
     # Open virtual trade monitoring
     # ------------------------------------------------------------------
 
-    def poll_open_trades(self, now_ts: Optional[int] = None) -> list[dict[str, Any]]:
-        now = int(now_ts) if now_ts is not None else int(time.time())
+    def _validate_monitoring_quote(
+        self,
+        quote: Quote,
+        *,
+        entry_ts: int,
+        sl_armed_ts: int,
+        last_valid_quote_ts_ms: Optional[int],
+        obs_ms: int,
+        req_sent_ms: int,
+        max_future_drift_ms: int = 2000,
+    ) -> tuple[bool, Optional[str], Optional[int], Optional[int]]:
+        """Validate monitoring quote freshness, timestamp provenance, and chronology."""
+        if int(quote.ts) <= 0 and quote.exchange_ts_ms is None:
+            return False, "missing_timestamp", None, None
+        if (
+            bool(self.config.require_reliable_quote_timestamps)
+            and quote.timestamp_reliability == TS_UNKNOWN
+        ):
+            return False, "unreliable_timestamp", None, None
+
+        if quote.exchange_ts_ms is not None:
+            effective_ts_ms = int(quote.exchange_ts_ms)
+            raw_age_ms = int(obs_ms) - effective_ts_ms
+            if raw_age_ms < -int(max_future_drift_ms):
+                return False, "unreliable_timestamp", effective_ts_ms, None
+            quote_age_ms = 0 if raw_age_ms < 0 else raw_age_ms
+        elif quote.timestamp_source == TS_SOURCE_LOCAL_RECEIVE:
+            effective_ts_ms = int(
+                quote.request_sent_ts_ms
+                if quote.request_sent_ts_ms is not None
+                else req_sent_ms
+            )
+            raw_age_ms = int(obs_ms) - effective_ts_ms
+            if raw_age_ms < -int(max_future_drift_ms):
+                return False, "unreliable_timestamp", effective_ts_ms, None
+            quote_age_ms = max(0, raw_age_ms)
+        else:
+            effective_ts_ms = int(quote.ts) * 1000
+            raw_age_ms = int(obs_ms) - effective_ts_ms
+            if raw_age_ms < -int(max_future_drift_ms):
+                return False, "unreliable_timestamp", effective_ts_ms, None
+            quote_age_ms = 0 if raw_age_ms < 0 else raw_age_ms
+
+        if quote.quote_age_ms is not None:
+            quote_age_ms = max(quote_age_ms, int(quote.quote_age_ms))
+
+        if effective_ts_ms < int(entry_ts) * 1000:
+            return False, "before_entry", effective_ts_ms, quote_age_ms
+        if int(sl_armed_ts) > int(entry_ts) and effective_ts_ms < int(sl_armed_ts) * 1000:
+            return False, "before_level_armed", effective_ts_ms, quote_age_ms
+        if last_valid_quote_ts_ms is not None and effective_ts_ms < int(last_valid_quote_ts_ms):
+            return False, "out_of_order", effective_ts_ms, quote_age_ms
+
+        max_age_ms = max(1, int(self.config.max_execution_quote_age_ms))
+        if quote_age_ms > max_age_ms:
+            return False, "stale", effective_ts_ms, quote_age_ms
+
+        return True, None, effective_ts_ms, quote_age_ms
+
+    def _record_monitoring_failure(
+        self,
+        trade_id: int,
+        *,
+        exchange: str,
+        entry_ts: int,
+        obs_ms: int,
+        rtt_ms: int,
+        category: str,
+        is_transport_error: bool,
+    ) -> None:
+        obs_sec = int(obs_ms) // 1000
+        episode_id: Optional[int] = None
+        gap_sec = 0
+        with self._lock:
+            st = self._position_monitor.get(int(trade_id))
+            if st is not None:
+                st["attempt_count"] += 1
+                st["invalid_observation_count"] += 1
+                if is_transport_error:
+                    st["error_count"] += 1
+                st["invalid_reasons"][category] = (
+                    int(st["invalid_reasons"].get(category, 0)) + 1
+                )
+                if st["active_episode_start_ms"] is None:
+                    self._episode_seq += 1
+                    st["episode_count"] += 1
+                    st["active_episode_id"] = self._episode_seq
+                    anchor_ms = (
+                        int(st["last_valid_ts_ms"])
+                        if st["last_valid_ts_ms"] is not None
+                        else int(st["entry_ts_ms"])
+                    )
+                    st["active_episode_start_ms"] = anchor_ms
+                episode_id = st["active_episode_id"]
+                elapsed_ms = max(0, int(obs_ms) - int(st["active_episode_start_ms"]))
+                st["max_gap_ms"] = max(int(st["max_gap_ms"]), elapsed_ms)
+                gap_sec = elapsed_ms // 1000
+                timeout_deadline = int(entry_ts) + int(self.config.trade_timeout_sec)
+                if obs_sec >= timeout_deadline:
+                    st["timeout_delayed_sec"] = max(
+                        int(st["timeout_delayed_sec"]), obs_sec - timeout_deadline
+                    )
+        if trade_id > 0:
+            gap_start = self._trade_gap_state.get(trade_id)
+            if gap_start is None:
+                gap_start = int(
+                    self._trade_last_poll_ts.get(trade_id)
+                    or entry_ts
+                    or obs_sec
+                )
+                self._trade_gap_state[trade_id] = gap_start
+            db_gap_sec = max(gap_sec, max(0, obs_sec - int(gap_start)))
+            try:
+                storage.record_trade_data_gap(trade_id, db_gap_sec, increment_count=True)
+            except sqlite3.Error as db_exc:
+                self._record_db_error(db_exc, obs_sec)
+            self._trade_gap_state[trade_id] = int(gap_start)
+        self._append_monitoring_event(
+            {
+                "event_type": "position_poll",
+                "trade_id": int(trade_id),
+                "exchange": str(exchange).lower(),
+                "ts_ms": int(obs_ms),
+                "quote_status": "INVALID",
+                "reject_reason": str(category),
+                "episode_id": episode_id,
+                "rtt_ms": int(rtt_ms),
+            }
+        )
+
+    def poll_open_trades(
+        self,
+        now_ts: Optional[int] = None,
+        *,
+        now_ms: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        with self._poll_lock:
+            return self._poll_open_trades_locked(now_ts=now_ts, now_ms=now_ms)
+
+    def _poll_open_trades_locked(
+        self,
+        now_ts: Optional[int] = None,
+        *,
+        now_ms: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        fixed_time = now_ts is not None or now_ms is not None
+        poll_start_ms, poll_start_sec = self._resolve_now(now_ts, now_ms)
         notifications: list[dict[str, Any]] = []
         engine_cfg = self.config.engine_config
         taker_bps = float(engine_cfg.taker_fee_bps)
@@ -5378,20 +6562,61 @@ class APCShadowRunner:
         for trade in storage.get_open_virtual_trades():
             signal_id = str(trade.get("signal_id"))
             trade_id = int(trade.get("id") or 0)
+            entry_ts = int(trade.get("entry_ts") or 0)
+            sl_armed_ts_init = int(trade.get("sl_armed_ts") or entry_ts)
+            req_sent_ms, req_sent_sec = self._refresh_clock(
+                poll_start_ms, poll_start_sec, fixed_time=fixed_time
+            )
             try:
                 verify_trade_record_accounting(trade)
             except ArithmeticError as acc_exc:
-                self._record_accounting_error(acc_exc, now, f"restore:{signal_id}")
+                self._record_accounting_error(acc_exc, req_sent_sec, f"restore:{signal_id}")
             exchange = str(trade.get("exchange"))
             symbol = _normalize_symbol(trade.get("symbol"))
             side = str(trade.get("side"))
             if side not in ("LONG", "SHORT"):
                 continue
+            if trade_id > 0:
+                st_reg = self._register_trade_monitor(
+                    trade_id,
+                    signal_id=signal_id,
+                    exchange=exchange,
+                    symbol=symbol,
+                    entry_ts_ms=entry_ts * 1000,
+                    restarted=(trade_id in self._restored_trade_ids),
+                )
+                with self._lock:
+                    prev_poll_start = st_reg.get("last_poll_started_ts_ms")
+                    if prev_poll_start is not None:
+                        st_reg["poll_started_intervals_ms"].append(
+                            max(0, int(req_sent_ms) - int(prev_poll_start))
+                        )
+                    st_reg["last_poll_started_ts_ms"] = int(req_sent_ms)
+            mono_start = self._monotonic()
             try:
+                fetch_kwargs: dict[str, Any] = {
+                    "now_ts": (
+                        req_sent_sec
+                        if (
+                            fixed_time
+                            or self._clock_ms_fn is not None
+                            or self._clock_fn is not None
+                        )
+                        else None
+                    ),
+                }
+                if isinstance(self.market_data, market_data_mod.APCMarketDataProvider):
+                    fetch_kwargs["monitor_priority"] = True
                 quote = self.market_data.fetch_best_quote(
-                    exchange, symbol, now_ts=now
+                    exchange,
+                    symbol,
+                    **fetch_kwargs,
                 )
             except MarketDataError as exc:
+                obs_ms, _obs_sec = self._refresh_clock(
+                    req_sent_ms, req_sent_sec, fixed_time=fixed_time
+                )
+                rtt_ms = max(0, int(round((self._monotonic() - mono_start) * 1000)))
                 logger.warning(
                     "APC quote failed for %s %s on %s: %s",
                     symbol,
@@ -5399,28 +6624,152 @@ class APCShadowRunner:
                     exchange,
                     exc.code,
                 )
-                if trade_id > 0:
-                    gap_start = self._trade_gap_state.get(trade_id)
-                    if gap_start is None:
-                        gap_start = int(
-                            self._trade_last_poll_ts.get(trade_id)
-                            or trade.get("entry_ts")
-                            or now
-                        )
-                        self._trade_gap_state[trade_id] = gap_start
-                    gap_sec = max(0, int(now) - int(gap_start))
-                    try:
-                        storage.record_trade_data_gap(trade_id, gap_sec)
-                    except sqlite3.Error as db_exc:
-                        self._record_db_error(db_exc, now)
-                    self._trade_gap_state[trade_id] = int(gap_start)
+                fail_cat = (
+                    "unreliable_timestamp"
+                    if str(exc.code) == "INVALID_QUOTE_TIMESTAMP"
+                    else "transport_error"
+                )
+                self._record_monitoring_failure(
+                    trade_id,
+                    exchange=exchange,
+                    entry_ts=entry_ts,
+                    obs_ms=obs_ms,
+                    rtt_ms=rtt_ms,
+                    category=fail_cat,
+                    is_transport_error=(fail_cat == "transport_error"),
+                )
                 continue
+
+            obs_ms, now = self._refresh_clock(
+                req_sent_ms, req_sent_sec, fixed_time=fixed_time
+            )
+            rtt_ms = max(0, int(round((self._monotonic() - mono_start) * 1000)))
+            if (
+                quote.request_sent_ts_ms is not None
+                and quote.response_received_ts_ms is not None
+            ):
+                rtt_ms = max(
+                    rtt_ms,
+                    max(
+                        0,
+                        int(quote.response_received_ts_ms)
+                        - int(quote.request_sent_ts_ms),
+                    ),
+                )
+            with self._lock:
+                mon_st = self._position_monitor.get(trade_id) if trade_id > 0 else None
+                last_valid_quote_ts_ms = (
+                    mon_st["last_valid_quote_ts_ms"] if mon_st is not None else None
+                )
+            quote_valid, invalid_cat, effective_quote_ts_ms, quote_age_ms = (
+                self._validate_monitoring_quote(
+                    quote,
+                    entry_ts=entry_ts,
+                    sl_armed_ts=sl_armed_ts_init,
+                    last_valid_quote_ts_ms=last_valid_quote_ts_ms,
+                    obs_ms=obs_ms,
+                    req_sent_ms=req_sent_ms,
+                )
+            )
+            if not quote_valid:
+                self._record_monitoring_failure(
+                    trade_id,
+                    exchange=exchange,
+                    entry_ts=entry_ts,
+                    obs_ms=obs_ms,
+                    rtt_ms=rtt_ms,
+                    category=str(invalid_cat or "stale"),
+                    is_transport_error=False,
+                )
+                continue
+
             missed_minutes = 0
+            valid_interval_ms: Optional[int] = None
+            is_first_interval = False
+            closed_episode_id: Optional[int] = None
+            closed_gap_ms: Optional[int] = None
             if trade_id > 0:
+                with self._lock:
+                    st = self._position_monitor.get(trade_id)
+                    if st is not None:
+                        st["attempt_count"] += 1
+                        st["valid_observation_count"] += 1
+                        if st["restarted"] and not st["first_poll_seen"]:
+                            st["first_poll_seen"] = True
+                            st["restarted_gaps_excluded"] += 1
+                        elif not st["first_poll_seen"]:
+                            st["first_poll_seen"] = True
+                            valid_interval_ms = max(
+                                0, int(obs_ms) - int(st["entry_ts_ms"])
+                            )
+                            st["first_interval_ms"] = valid_interval_ms
+                            st["valid_intervals_ms"].append(valid_interval_ms)
+                            is_first_interval = True
+                        elif st["last_valid_ts_ms"] is not None:
+                            valid_interval_ms = max(
+                                0, int(obs_ms) - int(st["last_valid_ts_ms"])
+                            )
+                            st["valid_intervals_ms"].append(valid_interval_ms)
+
+                        if st["active_episode_start_ms"] is not None:
+                            closed_gap_ms = max(
+                                0, int(obs_ms) - int(st["active_episode_start_ms"])
+                            )
+                            closed_episode_id = st["active_episode_id"]
+                            st["max_gap_ms"] = max(
+                                int(st["max_gap_ms"]), closed_gap_ms
+                            )
+                            if closed_gap_ms > 10_000:
+                                st["gaps_over_10s"] += 1
+                            st["active_episode_id"] = None
+                            st["active_episode_start_ms"] = None
+                        elif valid_interval_ms is not None and valid_interval_ms > 10_000:
+                            st["gaps_over_10s"] += 1
+                            st["max_gap_ms"] = max(
+                                int(st["max_gap_ms"]), int(valid_interval_ms)
+                            )
+
+                        if valid_interval_ms is not None:
+                            st["successful_quote_intervals_ms"].append(int(valid_interval_ms))
+                        prev_upd = st.get("last_state_update_ts_ms")
+                        if prev_upd is not None:
+                            st["position_state_update_intervals_ms"].append(
+                                max(0, int(obs_ms) - int(prev_upd))
+                            )
+                        st["last_state_update_ts_ms"] = int(obs_ms)
+                        st["last_valid_ts_ms"] = int(obs_ms)
+                        st["last_valid_quote_ts_ms"] = effective_quote_ts_ms
+                        st["last_valid_age_ms"] = quote_age_ms
+
                 gap_start = self._trade_gap_state.pop(trade_id, None)
                 if gap_start is not None:
-                    missed_minutes = max(0, int(now - int(gap_start)) // 60)
+                    recovered_sec = max(0, int(now) - int(gap_start))
+                    if closed_gap_ms is not None:
+                        recovered_sec = max(recovered_sec, int(closed_gap_ms) // 1000)
+                    missed_minutes = recovered_sec // 60
+                    try:
+                        storage.record_trade_data_gap(
+                            trade_id, recovered_sec, increment_count=False
+                        )
+                    except sqlite3.Error as db_exc:
+                        self._record_db_error(db_exc, now)
                 self._trade_last_poll_ts[trade_id] = int(now)
+
+            self._append_monitoring_event(
+                {
+                    "event_type": "position_poll",
+                    "trade_id": int(trade_id),
+                    "exchange": str(exchange).lower(),
+                    "ts_ms": int(obs_ms),
+                    "quote_status": "VALID",
+                    "valid_interval_ms": valid_interval_ms,
+                    "is_first_interval": is_first_interval,
+                    "gap_ms": closed_gap_ms,
+                    "episode_id": closed_episode_id,
+                    "rtt_ms": int(rtt_ms),
+                    "quote_age_ms": quote_age_ms,
+                }
+            )
 
             recent_limit = max(5, int(missed_minutes) + 2)
             recent_candles: list[Any] = []
@@ -5558,7 +6907,7 @@ class APCShadowRunner:
             live_px = quote.bid if side == "LONG" else quote.ask
             excursion_prices = [int(live_px)]
             for candle in recent_candles:
-                if int(candle.ts) - 60 >= entry_ts:
+                if int(candle.ts) - 60 >= entry_ts and int(candle.ts) <= now:
                     excursion_prices.extend((int(candle.high), int(candle.low)))
             for px in excursion_prices:
                 if side == "LONG":
@@ -5575,15 +6924,20 @@ class APCShadowRunner:
                 return int(candle.ts) - 60
 
             def _sl_touched() -> bool:
-                if side == "LONG":
-                    if int(quote.bid) <= current_sl:
-                        return True
-                else:
-                    if int(quote.ask) >= current_sl:
-                        return True
+                quote_after_armed = (
+                    effective_quote_ts_ms is None
+                    or int(effective_quote_ts_ms) >= int(sl_armed_ts) * 1000
+                )
+                if quote_after_armed:
+                    if side == "LONG":
+                        if int(quote.bid) <= current_sl:
+                            return True
+                    else:
+                        if int(quote.ask) >= current_sl:
+                            return True
                 candle_cutoff = max(entry_ts, sl_armed_ts)
                 for candle in recent_candles:
-                    if _candle_open_ts(candle) < candle_cutoff:
+                    if _candle_open_ts(candle) < candle_cutoff or int(candle.ts) > now:
                         continue
                     if side == "LONG" and int(candle.low) <= current_sl:
                         return True
@@ -5601,7 +6955,7 @@ class APCShadowRunner:
                     if int(quote.ask) <= level:
                         return True
                 for candle in recent_candles:
-                    if _candle_open_ts(candle) < entry_ts:
+                    if _candle_open_ts(candle) < entry_ts or int(candle.ts) > now:
                         continue
                     if side == "LONG" and int(candle.high) >= level:
                         return True
@@ -5639,6 +6993,102 @@ class APCShadowRunner:
                     trigger = max(int(quote.ask), current_sl)
                 return _market_exit_ticks(trigger, stop_slip_bps)
 
+            def _count_funding_settlements_crossed(
+                open_ts: int,
+                close_ts: int,
+                interval_sec: int = 28800,
+            ) -> int:
+                if close_ts <= open_ts or interval_sec <= 0:
+                    return 0
+                return (int(close_ts) // interval_sec) - (int(open_ts) // interval_sec)
+
+            def _evaluate_funding_audit(
+                open_ts: int,
+                close_ts: int,
+                trade_row: Mapping[str, Any],
+            ) -> dict[str, Any]:
+                raw_interval_ms = trade_row.get("funding_interval_ms")
+                schedule_source = str(
+                    trade_row.get("funding_schedule_source") or ""
+                ).strip()
+                if raw_interval_ms is not None and int(raw_interval_ms) > 0:
+                    interval_ms = int(raw_interval_ms)
+                    interval_sec = max(1, interval_ms // 1000)
+                    schedule_reliability = (
+                        "CONFIRMED"
+                        if schedule_source and schedule_source != "ESTIMATED_8H_UTC"
+                        else "ESTIMATED"
+                    )
+                    if not schedule_source:
+                        schedule_source = "EXCHANGE_METADATA"
+                else:
+                    interval_ms = 28_800_000
+                    interval_sec = 28800
+                    schedule_source = "ESTIMATED_8H_UTC"
+                    schedule_reliability = "ESTIMATED"
+                crossings = _count_funding_settlements_crossed(
+                    open_ts, close_ts, interval_sec=interval_sec
+                )
+                crossed = bool(crossings > 0)
+                if not crossed:
+                    boundary_status = "NONE_CROSSED"
+                    cost_status = "FUNDING_COST_KNOWN"
+                    acct_status = "NONE_CROSSED"
+                elif schedule_reliability == "CONFIRMED":
+                    boundary_status = "FUNDING_SETTLEMENT_CONFIRMED"
+                    cost_status = "FUNDING_COST_UNKNOWN"
+                    acct_status = "UNKNOWN_NOT_APPLIED"
+                else:
+                    boundary_status = "FUNDING_BOUNDARY_ESTIMATED"
+                    cost_status = "FUNDING_COST_UNKNOWN"
+                    acct_status = "UNKNOWN_NOT_APPLIED"
+                return {
+                    "funding_interval_ms": interval_ms,
+                    "funding_schedule_source": schedule_source,
+                    "funding_schedule_reliability": schedule_reliability,
+                    "funding_settlements_crossed": crossings,
+                    "funding_settlement_crossed": crossed,
+                    "funding_boundary_status": boundary_status,
+                    "funding_cost_status": cost_status,
+                    "funding_accounting_status": acct_status,
+                }
+
+            def _detect_ambiguous_sl_bar_targets() -> list[str]:
+                """Detect if a closed bar simultaneously touched current_sl and an active target."""
+                targets: list[str] = []
+                candle_cutoff = max(entry_ts, sl_armed_ts)
+                for candle in recent_candles:
+                    if _candle_open_ts(candle) < candle_cutoff or int(candle.ts) > now:
+                        continue
+                    sl_hit_bar = (
+                        (side == "LONG" and int(candle.low) <= current_sl)
+                        or (side == "SHORT" and int(candle.high) >= current_sl)
+                    )
+                    if not sl_hit_bar:
+                        continue
+                    if not tp1_hit and tp1_ticks > 0:
+                        if (side == "LONG" and int(candle.high) >= tp1_ticks) or (
+                            side == "SHORT" and int(candle.low) <= tp1_ticks
+                        ):
+                            if "TP1" not in targets:
+                                targets.append("TP1")
+                    if (
+                        state.stage.order < ExitStage.STAGE_2_BE.order
+                        and be_trigger > 0
+                    ):
+                        if (side == "LONG" and int(candle.high) >= be_trigger) or (
+                            side == "SHORT" and int(candle.low) <= be_trigger
+                        ):
+                            if "BE_TRIGGER" not in targets:
+                                targets.append("BE_TRIGGER")
+                    if tp2_ticks > 0 and tp2_exit_ts_local is None:
+                        if (side == "LONG" and int(candle.high) >= tp2_ticks) or (
+                            side == "SHORT" and int(candle.low) <= tp2_ticks
+                        ):
+                            if "TP2" not in targets:
+                                targets.append("TP2")
+                return targets
+
             def _finalize_close(
                 exit_ticks: int,
                 exit_rate: Decimal,
@@ -5649,6 +7099,7 @@ class APCShadowRunner:
                 current_sl_val: int,
                 sl_armed_val: int,
                 last_trail_val: int,
+                ambiguous_bar_targets: Optional[list[str]] = None,
             ) -> dict[str, Any]:
                 steps_to_close = max(0, int(remaining))
                 if steps_to_close > 0:
@@ -5721,6 +7172,8 @@ class APCShadowRunner:
                 )
                 is_loss = total_net <= 0
                 with self._lock:
+                    if trade_id > 0 and trade_id in self._position_monitor:
+                        self._position_monitor[trade_id]["closed"] = True
                     self._sync_daily_locked(now)
                     self._daily_pnl_usd += total_net
                     cooldown = (
@@ -5748,6 +7201,35 @@ class APCShadowRunner:
                     else:
                         self._consecutive_losses = 0
 
+                ambiguous_targets = list(ambiguous_bar_targets or ())
+                ambiguous_exit = bool(ambiguous_targets)
+                funding_audit = _evaluate_funding_audit(entry_ts, now, trade)
+                funding_crossings = int(funding_audit["funding_settlements_crossed"])
+                funding_crossed = bool(funding_audit["funding_settlement_crossed"])
+                funding_status = str(funding_audit["funding_accounting_status"])
+                if (
+                    self.opportunity_tracker is not None
+                    and getattr(self.opportunity_tracker, "enabled", False)
+                ):
+                    try:
+                        self.opportunity_tracker.notify_baseline_trade_closed(
+                            candidate_id=trade.get("candidate_id"),
+                            closed_ts_ms=int(obs_ms),
+                        )
+                    except Exception:
+                        pass
+                self._append_monitoring_event(
+                    {
+                        "event_type": "trade_exit_audit",
+                        "trade_id": int(trade_id),
+                        "exchange": str(exchange).lower(),
+                        "ts_ms": int(obs_ms),
+                        "exit_reason": str(reason),
+                        "ambiguous_bar_exit": ambiguous_exit,
+                        "ambiguous_bar_targets": ambiguous_targets,
+                        **funding_audit,
+                    }
+                )
                 payload = {
                     "kind": "trade_closed",
                     "signal_id": signal_id,
@@ -5756,6 +7238,10 @@ class APCShadowRunner:
                     "symbol": symbol,
                     "side": side,
                     "exit_reason": reason,
+                    "ambiguous_bar_exit": ambiguous_exit,
+                    "ambiguous_bar_targets": ambiguous_targets,
+                    **funding_audit,
+                    "signed_funding_usd": None if funding_crossed else 0.0,
                     "exit_ticks": int(exit_ticks),
                     "actual_exit": actual_exit,
                     "gross_pnl_usd": total_gross,
@@ -5815,6 +7301,7 @@ class APCShadowRunner:
                         ExitStage.STAGE_2_BE: "BREAKEVEN_STOP",
                         ExitStage.STAGE_3_RUNNER: "RUNNER_TRAIL_STOP",
                     }.get(state.stage, "STOP_LOSS")
+                    ambiguous_targets = _detect_ambiguous_sl_bar_targets()
                     _finalize_close(
                         _stop_exit_ticks(),
                         taker_rate,
@@ -5824,6 +7311,7 @@ class APCShadowRunner:
                         current_sl_val=current_sl,
                         sl_armed_val=sl_armed_ts,
                         last_trail_val=last_trail_ts,
+                        ambiguous_bar_targets=ambiguous_targets,
                     )
                     break
 
@@ -6260,9 +7748,24 @@ class APCShadowRunner:
                 exchange_health = {}
         return {
             "paused": bool(storage.is_apc_paused()),
+            "run_id": self._run_id,
+            "build_commit": self._build_commit,
+            "build_verified": bool(
+                self._build_commit and str(self._build_commit).upper() != "UNKNOWN"
+            ),
+            "config_hash": self._config_hash(),
+            "strategy_version": APC_VERSION,
+            "run_started_ts_utc": self._run_started_ts_utc,
             "pending_candidates": pending_count,
             "open_trades": len(open_trades),
             "open_virtual_trades": [dict(trade) for trade in open_trades],
+            "position_monitoring": self.get_position_monitoring_metrics(
+                now_ms=int(now) * 1000
+            ),
+            "monitoring_sla": aggregate_monitoring_journal(
+                self.get_monitoring_events(),
+                window_end_ms=int(now) * 1000,
+            ),
             "db_health": db_health,
             "db_error_count": db_error_count,
             "accounting_halt": accounting_halt,

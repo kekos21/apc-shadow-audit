@@ -815,8 +815,86 @@ def test_format_diagnostics_message_plain_text_no_none_and_limited(apc_db):
     assert "3. Длина отката k и выходы" in text
     assert "4. MFE / MAE по исходам" in text
     assert "Готовность к Live (0/150 сделок)" in text
+    assert "✅" not in text
+    assert "NOT_OBSERVED" in text
     assert "None" not in text
     assert len(text) < 3900
+
+
+def test_format_diagnostics_live_readiness_honest_states():
+    base = {
+        "strategy_version": "1.2.4",
+        "by_grade": {},
+        "by_stop_bucket": {},
+        "by_pullback_k": {},
+        "mfe_mae_by_outcome": {},
+        "timeout_share_pct": 0.0,
+    }
+    # 1) trades == 0 -> NOT_OBSERVED, zero green checkmarks
+    zero_text = format_diagnostics_message(
+        {
+            **base,
+            "live_readiness": {
+                "trades_cnt": 0,
+                "min_trades_target": 150,
+                "expectancy_r": 0.0,
+                "profit_factor": None,
+                "timeout_share_pct": 0.0,
+                "net_r_ex_top2": 0.0,
+                "net_pnl_ex_top2_usd": 0.0,
+                "max_losing_streak": 0,
+                "ready_for_live": False,
+            },
+        }
+    )
+    assert "✅" not in zero_text
+    assert "NOT_OBSERVED" in zero_text
+    assert "⛔ РАНО к Live (NOT_OBSERVED)" in zero_text
+
+    # 2) 0 < trades < target -> INSUFFICIENT_DATA, zero green checkmarks
+    small_text = format_diagnostics_message(
+        {
+            **base,
+            "live_readiness": {
+                "trades_cnt": 12,
+                "min_trades_target": 150,
+                "expectancy_r": 0.45,
+                "profit_factor": 2.1,
+                "timeout_share_pct": 5.0,
+                "net_r_ex_top2": 3.5,
+                "net_pnl_ex_top2_usd": 35.0,
+                "max_losing_streak": 1,
+                "ready_for_live": False,
+            },
+        }
+    )
+    assert "✅" not in small_text
+    assert "INSUFFICIENT_DATA" in small_text
+    assert "⛔ РАНО к Live (INSUFFICIENT_DATA)" in small_text
+
+    # 3) trades >= target -> actual pass/fail checks evaluated
+    full_text = format_diagnostics_message(
+        {
+            **base,
+            "live_readiness": {
+                "trades_cnt": 150,
+                "min_trades_target": 150,
+                "expectancy_r": 0.25,
+                "profit_factor": 1.5,
+                "timeout_share_pct": 12.0,
+                "net_r_ex_top2": 10.0,
+                "net_pnl_ex_top2_usd": -5.0,
+                "max_losing_streak": 4,
+                "ready_for_live": False,
+            },
+        }
+    )
+    assert "✅ Сделок: 150/150" in full_text
+    assert "✅ Expectancy R: +0.25R" in full_text
+    assert "⛔ Net PnL без топ-2: −5.00 USDT" in full_text
+    assert "ℹ️ Макс. серия убытков: 4" in full_text
+    assert "NOT_OBSERVED" not in full_text
+    assert "INSUFFICIENT_DATA" not in full_text
 
 
 def test_bot_apc_diag_and_version_filtered_stats(monkeypatch, apc_db):
@@ -1060,7 +1138,8 @@ def test_gate2_worker_sqlite_open_failure_sends_no_false_signal(apc_db, monkeypa
     rows = storage.get_recent_evaluations(limit=10)
     assert all(row["status"] != "SIGNAL" for row in rows)
 
-    # Next retry succeeds and the real signal card is delivered once.
+    # Next retry with a fresh quote succeeds and the real signal card is delivered once.
+    provider.set_quote(exchange, symbol, Quote(step_now + 2, 10160, 10162))
     worker.run_once(now_ts=step_now + 2)
     assert len(sent) == 1
     assert "🟢 LONG — SOLUSDT" in sent[0][1]

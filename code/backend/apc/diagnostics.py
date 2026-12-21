@@ -45,6 +45,54 @@ NEARMISS_DATA_INCOMPLETE = "DATA_INCOMPLETE"
 
 _OPTIONAL_LAZY_CONTEXT_CHECKS = frozenset({"funding", "btc_adverse", "htf_wall"})
 
+# Mandatory atomic checks required before a single-failure evaluation can be
+# promoted to TRUE_NEAR_MISS / FULL_MODEL. Indexed by signal model version
+# (and optional stage subset for stage-scoped diagnostics).
+MANDATORY_CHECKS_BY_VERSION: dict[str, tuple[str, ...]] = {
+    "1.2.1": (
+        "candles_data",
+        "symbol_mapping",
+        "event_validity",
+        "atr",
+        "rvol",
+        "impulse_atr",
+        "body_ratio",
+        "breakout",
+        "direction_conflict",
+        "pullback",
+        "confirmation",
+        "quote_sync",
+        "spread",
+        "basis",
+        "entry_deviation",
+        "position_size",
+        "stop_range",
+        "friction",
+        "target",
+        "score",
+        "liquidity_24h",
+        "btc_shock",
+        "portfolio_risk",
+    ),
+}
+
+MANDATORY_CHECKS_BY_STAGE: dict[str, tuple[str, ...]] = {
+    "STRUCTURAL": (
+        "candles_data",
+        "symbol_mapping",
+        "event_validity",
+        "atr",
+        "rvol",
+        "impulse_atr",
+        "body_ratio",
+        "breakout",
+        "direction_conflict",
+        "pullback",
+        "confirmation",
+    ),
+    "FULL": MANDATORY_CHECKS_BY_VERSION["1.2.1"],
+}
+
 CHECK_GROUPS = (
     "DATA",
     "EVENT",
@@ -517,14 +565,20 @@ def validate_funnel_monotonic(
         previous = current
 
 
-def classify_nearmiss_tier(checks: Mapping[str, Any]) -> dict[str, Any]:
+def classify_nearmiss_tier(
+    checks: Mapping[str, Any],
+    *,
+    model_version: Optional[str] = None,
+    stage: Optional[str] = None,
+) -> dict[str, Any]:
     """Classify a single-failure evaluation into TRUE / PARTIAL / DATA_INCOMPLETE.
 
-    ``TRUE_NEAR_MISS`` is granted only when exactly one atomic check failed and
-    every other mandatory check in the pipeline was actually evaluated and passed
-    (optional lazy context checks such as ``htf_wall`` or optional ``funding`` /
-    ``btc_adverse`` are listed explicitly in ``unverified_checks`` rather than
-    silently treated as passed).
+    ``TRUE_NEAR_MISS`` is granted only when exactly one atomic check failed AND
+    every other mandatory check for the applicable model version and stage is
+    present, was actually evaluated, and passed (optional lazy context checks
+    such as ``htf_wall`` or optional ``funding`` / ``btc_adverse`` are listed
+    explicitly in ``unverified_checks`` rather than silently treated as passed).
+    Missing mandatory keys are never silently treated as ``PASS``.
     """
     items = checks.get("items") if isinstance(checks, Mapping) else None
     groups = checks.get("groups") if isinstance(checks, Mapping) else None
@@ -546,17 +600,50 @@ def classify_nearmiss_tier(checks: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     failed_key = failed[0]
+    ver_key = str(model_version or "1.2.1")
+    stage_key = str(stage or "FULL").upper()
+    if stage is not None and stage_key in MANDATORY_CHECKS_BY_STAGE:
+        mandatory_keys = MANDATORY_CHECKS_BY_STAGE[stage_key]
+    else:
+        mandatory_keys = MANDATORY_CHECKS_BY_VERSION.get(
+            ver_key, MANDATORY_CHECKS_BY_VERSION["1.2.1"]
+        )
+
     has_required_insufficient = False
     has_required_not_evaluated = False
-    unverified: list[str] = []
+    missing_mandatory: list[str] = []
+    unverified_set: set[str] = set()
 
-    for key, val in items.items():
-        if str(key) == failed_key or not isinstance(val, Mapping):
+    # 1) Verify every mandatory check for the applicable version/stage is present
+    #    and actually evaluated (a missing key is NEVER equal to PASS).
+    for req_key in mandatory_keys:
+        if req_key == failed_key:
+            continue
+        val = items.get(req_key)
+        if not isinstance(val, Mapping):
+            missing_mandatory.append(req_key)
+            unverified_set.add(req_key)
+            has_required_not_evaluated = True
             continue
         status = str(val.get("status") or CHECK_NOT_EVALUATED)
-        is_optional = str(key) in _OPTIONAL_LAZY_CONTEXT_CHECKS
+        if status == CHECK_INSUFFICIENT_DATA:
+            unverified_set.add(req_key)
+            has_required_insufficient = True
+        elif status != CHECK_PASS:
+            unverified_set.add(req_key)
+            has_required_not_evaluated = True
+
+    # 2) Inspect any additional keys present in items (including optional lazy
+    #    context checks and extra custom checks from legacy/extended payloads).
+    mandatory_set = set(mandatory_keys)
+    for key, val in items.items():
+        key_str = str(key)
+        if key_str == failed_key or key_str in mandatory_set or not isinstance(val, Mapping):
+            continue
+        status = str(val.get("status") or CHECK_NOT_EVALUATED)
+        is_optional = key_str in _OPTIONAL_LAZY_CONTEXT_CHECKS
         if status in (CHECK_NOT_EVALUATED, CHECK_INSUFFICIENT_DATA):
-            unverified.append(str(key))
+            unverified_set.add(key_str)
         if is_optional:
             continue
         if status == CHECK_INSUFFICIENT_DATA:
@@ -567,12 +654,13 @@ def classify_nearmiss_tier(checks: Mapping[str, Any]) -> dict[str, Any]:
     if str(groups.get("CONTEXT") or "") == CHECK_INSUFFICIENT_DATA:
         has_required_insufficient = True
 
+    unverified = sorted(unverified_set)
     if has_required_insufficient:
         tier = NEARMISS_DATA_INCOMPLETE
         scope = "DATA_INCOMPLETE"
     elif has_required_not_evaluated:
         tier = NEARMISS_PARTIAL
-        scope = "PARTIAL_PIPELINE"
+        scope = "INCOMPLETE_SCHEMA" if missing_mandatory else "PARTIAL_PIPELINE"
     else:
         tier = NEARMISS_TRUE
         scope = "FULL_MODEL" if not unverified else "CORE_AND_EXECUTION_VERIFIED"
@@ -580,7 +668,7 @@ def classify_nearmiss_tier(checks: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "nearmiss_tier": tier,
         "nearmiss_scope": scope,
-        "unverified_checks": sorted(unverified),
+        "unverified_checks": unverified,
     }
 
 
@@ -2442,6 +2530,260 @@ def _first_present(*values: Any) -> Any:
     return None
 
 
+def _exact_percentile(values: Sequence[float], pct: float) -> Optional[float]:
+    """Compute exact interpolated percentile directly on raw observations."""
+    if not values:
+        return None
+    ordered = sorted(float(v) for v in values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (len(ordered) - 1) * float(pct) / 100.0
+    lower = int(rank)
+    upper = min(len(ordered) - 1, lower + 1)
+    if lower == upper:
+        return ordered[lower]
+    weight = rank - lower
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * weight
+
+
+def _summarize_latency_series(
+    values: Sequence[float],
+    *,
+    over_threshold_ms: Optional[float] = None,
+) -> dict[str, Any]:
+    raw = [float(v) for v in values if v is not None]
+    out: dict[str, Any] = {
+        "n": len(raw),
+        "p50": round(_exact_percentile(raw, 50.0), 3) if raw else None,
+        "p95": round(_exact_percentile(raw, 95.0), 3) if raw else None,
+        "p99": round(_exact_percentile(raw, 99.0), 3) if raw else None,
+        "max": round(max(raw), 3) if raw else None,
+    }
+    if over_threshold_ms is not None:
+        out["over_10s_count"] = sum(1 for v in raw if v > float(over_threshold_ms))
+    return out
+
+
+def aggregate_monitoring_journal(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    window_start_ms: Optional[int] = None,
+    window_end_ms: Optional[int] = None,
+    sla_p95_ms: float = 2500.0,
+    sla_p99_ms: float = 4000.0,
+    sla_max_gap_ms: float = 10000.0,
+) -> dict[str, Any]:
+    """Aggregate anonymized position-monitoring & step-latency journal events.
+
+    Never averages percentiles across positions/exchanges; computes exact
+    percentiles on pooled raw intervals and reports breakdowns per position
+    and per exchange separately from RTT and step latency.
+    """
+    filtered: list[Mapping[str, Any]] = []
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        ts_val = ev.get("ts_ms")
+        if ts_val is not None:
+            ts_int = int(ts_val)
+            if window_start_ms is not None and ts_int < int(window_start_ms):
+                continue
+            if window_end_ms is not None and ts_int >= int(window_end_ms):
+                continue
+        filtered.append(ev)
+
+    pooled_intervals: list[float] = []
+    pooled_rtts: list[float] = []
+    step_latencies: list[float] = []
+    total_attempts = 0
+    valid_observations = 0
+
+    pos_buckets: dict[Any, dict[str, Any]] = {}
+    ex_buckets: dict[str, dict[str, Any]] = {}
+    closed_trade_ids: set[Any] = set()
+
+    for ev in filtered:
+        ev_type = str(ev.get("event_type") or "")
+        if ev_type == "step_latency":
+            step_val = ev.get("step_latency_ms")
+            if step_val is not None:
+                step_latencies.append(float(step_val))
+            continue
+        if ev_type == "trade_exit_audit":
+            if ev.get("trade_id") is not None:
+                closed_trade_ids.add(ev.get("trade_id"))
+            continue
+        if ev_type != "position_poll":
+            continue
+        trade_id = ev.get("trade_id")
+        exchange = str(ev.get("exchange") or "unknown").lower()
+        quote_status = str(ev.get("quote_status") or "")
+        total_attempts += 1
+        is_valid = quote_status == "VALID"
+        if is_valid:
+            valid_observations += 1
+
+        pb = pos_buckets.setdefault(
+            trade_id,
+            {
+                "exchange": exchange,
+                "intervals": [],
+                "rtts": [],
+                "attempts": 0,
+                "valid_count": 0,
+                "error_count": 0,
+                "episodes": set(),
+                "first_interval_ms": None,
+                "last_valid_ts_ms": None,
+                "open_tail_ms": 0,
+                "max_gap_ms": 0,
+            },
+        )
+        pb["attempts"] += 1
+        if is_valid:
+            pb["valid_count"] += 1
+            if ev.get("ts_ms") is not None:
+                ts_int = int(ev["ts_ms"])
+                if pb["last_valid_ts_ms"] is None or ts_int > pb["last_valid_ts_ms"]:
+                    pb["last_valid_ts_ms"] = ts_int
+        else:
+            pb["error_count"] += 1
+        if ev.get("episode_id") is not None:
+            pb["episodes"].add(ev["episode_id"])
+
+        eb = ex_buckets.setdefault(
+            exchange,
+            {"intervals": [], "rtts": [], "attempts": 0, "valid_count": 0, "error_count": 0},
+        )
+        eb["attempts"] += 1
+        if is_valid:
+            eb["valid_count"] += 1
+        else:
+            eb["error_count"] += 1
+
+        rtt_val = ev.get("rtt_ms")
+        if rtt_val is not None:
+            rtt_f = float(rtt_val)
+            pooled_rtts.append(rtt_f)
+            pb["rtts"].append(rtt_f)
+            eb["rtts"].append(rtt_f)
+
+        interval_val = ev.get("valid_interval_ms")
+        if interval_val is not None:
+            int_f = float(interval_val)
+            pooled_intervals.append(int_f)
+            pb["intervals"].append(int_f)
+            eb["intervals"].append(int_f)
+            if pb["first_interval_ms"] is None and ev.get("is_first_interval"):
+                pb["first_interval_ms"] = int_f
+        gap_val = ev.get("gap_ms")
+        if gap_val is not None:
+            pb["max_gap_ms"] = max(pb["max_gap_ms"], float(gap_val))
+
+    if window_end_ms is not None:
+        end_ms = int(window_end_ms)
+        for tid, pb in pos_buckets.items():
+            if tid in closed_trade_ids:
+                pb["open_tail_ms"] = 0
+                continue
+            if pb["last_valid_ts_ms"] is not None:
+                tail = max(0, end_ms - int(pb["last_valid_ts_ms"]))
+                pb["open_tail_ms"] = tail
+                pb["max_gap_ms"] = max(pb["max_gap_ms"], float(tail))
+
+    observed_positions = len(pos_buckets)
+    interval_summary = _summarize_latency_series(
+        pooled_intervals, over_threshold_ms=sla_max_gap_ms
+    )
+    rtt_summary = _summarize_latency_series(pooled_rtts)
+    step_summary = _summarize_latency_series(step_latencies)
+    coverage = (
+        round(valid_observations / total_attempts, 6) if total_attempts > 0 else None
+    )
+
+    by_position: dict[Any, dict[str, Any]] = {}
+    open_tail_breaches = 0
+    for tid, pb in pos_buckets.items():
+        pos_int = _summarize_latency_series(
+            pb["intervals"], over_threshold_ms=sla_max_gap_ms
+        )
+        if pb["open_tail_ms"] > sla_max_gap_ms:
+            open_tail_breaches += 1
+        by_position[tid] = {
+            "exchange": pb["exchange"],
+            **pos_int,
+            "attempts": pb["attempts"],
+            "valid_count": pb["valid_count"],
+            "error_count": pb["error_count"],
+            "episode_count": len(pb["episodes"]),
+            "first_interval_ms": pb["first_interval_ms"],
+            "open_tail_ms": pb["open_tail_ms"],
+            "max_gap_ms": max(float(pb["max_gap_ms"]), float(pos_int["max"] or 0.0)),
+            "rtt_ms": _summarize_latency_series(pb["rtts"]),
+        }
+
+    by_exchange: dict[str, dict[str, Any]] = {}
+    for ex, eb in sorted(ex_buckets.items()):
+        by_exchange[ex] = {
+            **_summarize_latency_series(
+                eb["intervals"], over_threshold_ms=sla_max_gap_ms
+            ),
+            "attempts": eb["attempts"],
+            "valid_count": eb["valid_count"],
+            "error_count": eb["error_count"],
+            "rtt_ms": _summarize_latency_series(eb["rtts"]),
+        }
+
+    sla_breaches: list[str] = []
+    bottleneck: Optional[str] = None
+    if observed_positions == 0 or interval_summary["n"] == 0:
+        status = "MARKET_VALIDATION_NOT_OBSERVED"
+    else:
+        if interval_summary["p95"] is not None and interval_summary["p95"] > sla_p95_ms:
+            sla_breaches.append(
+                f"p95_interval_ms={interval_summary['p95']} > {sla_p95_ms}"
+            )
+        if interval_summary["p99"] is not None and interval_summary["p99"] > sla_p99_ms:
+            sla_breaches.append(
+                f"p99_interval_ms={interval_summary['p99']} > {sla_p99_ms}"
+            )
+        if int(interval_summary.get("over_10s_count") or 0) > 0:
+            sla_breaches.append(
+                f"gaps_over_10s={interval_summary['over_10s_count']} > 0"
+            )
+        if open_tail_breaches > 0:
+            sla_breaches.append(f"open_tails_over_10s={open_tail_breaches} > 0")
+        status = "FAIL" if sla_breaches else "PASS"
+        if sla_breaches:
+            worst_ex = max(
+                by_exchange.items(),
+                key=lambda kv: float(kv[1].get("max") or 0.0),
+                default=(None, {}),
+            )
+            step_max = float(step_summary.get("max") or 0.0)
+            rtt_max = float(rtt_summary.get("max") or 0.0)
+            if step_max >= rtt_max and step_max > sla_p95_ms:
+                bottleneck = f"step_latency_blocking(max={step_max}ms)"
+            elif worst_ex[0] is not None:
+                bottleneck = f"exchange:{worst_ex[0]}(max_interval={worst_ex[1].get('max')}ms)"
+
+    return {
+        "status": status,
+        "observed_positions": observed_positions,
+        "total_attempts": total_attempts,
+        "valid_observations": valid_observations,
+        "total_intervals": interval_summary["n"],
+        "coverage": coverage,
+        "interval_ms": interval_summary,
+        "by_position": by_position,
+        "by_exchange": by_exchange,
+        "rtt_ms": rtt_summary,
+        "step_latency_ms": step_summary,
+        "sla_breaches": sla_breaches,
+        "bottleneck": bottleneck,
+    }
+
+
 __all__ = [
     "CHECK_PASS",
     "CHECK_FAIL",
@@ -2449,11 +2791,14 @@ __all__ = [
     "CHECK_INSUFFICIENT_DATA",
     "CHECK_GROUPS",
     "FUNNEL_STAGE_KEYS",
+    "MANDATORY_CHECKS_BY_VERSION",
+    "MANDATORY_CHECKS_BY_STAGE",
     "NEARMISS_TRUE",
     "NEARMISS_PARTIAL",
     "NEARMISS_DATA_INCOMPLETE",
     "hypothesis_stage_depth",
     "aggregate_candidate_funnel",
+    "aggregate_monitoring_journal",
     "validate_funnel_monotonic",
     "classify_nearmiss_tier",
     "merge_stage_flags",
