@@ -58,3 +58,9 @@
 3. Честность `ShadowBookManager`/`ResearchRuntimeCoordinator`: котировки, спред/базис, `entry_deviation`, комиссии, одинаковый `$1000` риск и сравнение с `Common Benchmark`.
 4. Архитектура runtime wiring (`notifier.py`, `runner.py`, `market_data.py`, `research/runtime.py`) и изоляция research-хуков от `APC BASELINE`.
 5. Судьба `APC 1m` по данным `Gate 3.5A` и готовность к `v1.2.6 Deterministic Replay & Filter Ablation`.
+
+## Живой smoke-срез БД (`2026-12-21`, без пользовательских таблиц)
+
+- [`data/apc_only_audit.sqlite3.gz`](data/apc_only_audit.sqlite3.gz) — read-only выгрузка **только 19 таблиц `apc_*`** (`871K` в gzip, `11M` распакованная; пользовательские таблицы, ключи бирж, чаты и инвайты исключены, скан на IP/секреты — `0` совпадений).
+- [`reports/APC_v1.2.5.9_LIVE_TELEMETRY_SNAPSHOT_2026-12-21.md`](reports/APC_v1.2.5.9_LIVE_TELEMETRY_SNAPSHOT_2026-12-21.md) — читаемая сводка (размеры таблиц, воронка `apc_execution_attempts`, оценки и режимы `VEB`/`LSR`, сигнал `LSR INITUSDT`, проверка `exchange_ts_ms` после хотфикса `6fb74ef`).
+- Важно: это ранний smoke-срез (~30–60 мин), **не** статистическое доказательство доходности.
