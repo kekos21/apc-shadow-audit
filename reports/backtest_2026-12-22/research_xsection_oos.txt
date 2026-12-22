@@ -1,0 +1,12 @@
+reversal  L= 96 H=576 n=  4 gross=+1.626% net=+1.106% daily=-0.223% total=-6.49% dd=29.31% wr=25.0% t=+0.09
+momentum  L= 96 H=576 n=  4 gross=-1.626% net=-2.146% daily=-0.871% total=-23.09% dd=45.60% wr=75.0% t=-0.17
+reversal  L=576 H=576 n=  4 gross=+5.170% net=+4.650% daily=+0.175% total=+5.40% dd=22.13% wr=50.0% t=+0.33
+momentum  L=576 H=576 n=  4 gross=-5.170% net=-5.690% daily=-1.533% total=-37.09% dd=51.65% wr=50.0% t=-0.41
+reversal  L= 96 H= 96 n= 29 gross=-2.139% net=-2.659% daily=-3.413% total=-64.72% dd=73.13% wr=37.9% t=-1.16
+momentum  L= 96 H= 96 n= 29 gross=+2.139% net=+1.619% daily=+0.861% total=+29.34% dd=26.02% wr=55.2% t=+0.70
+reversal  L=192 H=192 n= 14 gross=+3.108% net=+2.588% daily=+0.904% total=+31.00% dd=33.03% wr=50.0% t=+0.84
+momentum  L=192 H=192 n= 14 gross=-3.108% net=-3.628% daily=-2.055% total=-46.37% dd=57.62% wr=42.9% t=-1.17
+reversal  L=288 H=192 n= 14 gross=+2.418% net=+1.898% daily=+0.395% total=+12.56% dd=33.06% wr=50.0% t=+0.48
+momentum  L=288 H=192 n= 14 gross=-2.418% net=-2.938% daily=-1.945% total=-44.53% dd=50.77% wr=42.9% t=-0.75
+reversal  L=288 H=576 n=  4 gross=+39.916% net=+39.396% daily=+3.205% total=+157.67% dd=12.30% wr=50.0% t=+1.19
+momentum  L=288 H=576 n=  4 gross=-39.916% net=-40.436% daily=-100.000% total=-146.33% dd=152.90% wr=50.0% t=-1.22
